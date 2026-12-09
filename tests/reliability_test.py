@@ -162,12 +162,13 @@ class NationalStoryTests(unittest.TestCase):
         posted = [{"title": "Nowhere to hide for crime fugitives - NST Online", "link": "https://a"}]
         self.assertTrue(is_duplicate("[UPDATED] Nowhere to hide for crime fugitives - NST Online", "https://b", posted))
 
-    def test_only_posts_from_the_last_day_count_towards_the_story_limit(self):
+    def test_only_recent_posts_count_towards_the_story_limit(self):
         now = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
         posted = [{"title": "SPM paper leak: three teachers charged", "link": "https://a"},
                   {"title": "SPM paper leak: police record statements", "link": "https://b"}]
         title = "SPM paper leak candidates to resit in January"
-        for created, full in (("2026-12-09T01:00:00.000Z", True), ("2026-12-07T01:00:00.000Z", False)):
+        for created, full in (("2026-12-09T01:00:00.000Z", True), ("2026-12-08T06:00:00.000Z", True),
+                              ("2026-12-07T01:00:00.000Z", False)):
             with self.subTest(created=created):
                 self.assertEqual(story_is_full(title, [dict(r, created=created) for r in posted], now), full)
         # So are different Bills passed on the same day.
@@ -208,7 +209,7 @@ class DeliveryTests(unittest.TestCase):
                  "Police record statements over SPM paper leak"]
         others = ["Police arrest man for murder in Klang", "Police arrest woman for murder in Muar"]
         count = self.run_pipeline([article(title) for title in story + others], reply(200))[0]
-        self.assertEqual(count, 2 + len(others))
+        self.assertEqual(count, 1 + len(others))
 
     @quiet
     def test_failed_send_is_not_recorded_as_posted(self):

@@ -5,6 +5,7 @@ name no country at all: a Malaysian outlet's story is then taken as Malaysian,
 and anyone else's stays unclassified instead of going to whichever feed found it.
 """
 
+import functools
 import html
 import re
 import unicodedata
@@ -378,7 +379,8 @@ def is_duplicate(title, link, records):
     return False
 
 
-STORY_LIMIT = 2   # posts a day about the same event
+STORY_LIMIT = 1                      # posts about the same event
+STORY_WINDOW = timedelta(hours=36)   # how long after a post the event counts as covered
 
 # Words that say nothing about WHICH story it is. Honorifics, two-word place names
 # and "Anwar Ibrahim" are here because each would otherwise count as two matches.
@@ -389,6 +391,8 @@ then them they their his her its our your you who what which when where why how 
 other such only also just new say said tell told want call urge ask seek set get see mull make take give
 back out off down via per today yesterday tomorrow year month week day one two three four five six seven
 eight nine ten first second third next last watch video live update explainer focus breaking
+monday tuesday wednesday thursday friday saturday sunday january february april june july august
+september october november december
 
 dan atau yang untuk dengan oleh akan telah sudah belum tidak bukan ini itu mereka dia kita kami ada
 adalah dalam selepas sebelum kerana jika bagi serta antara lain tahun bulan hari minggu
@@ -409,34 +413,73 @@ ibrahim pakatan harapan barisan nasional perikatan
 
 united states american british china chinese india indian thai thailand singapore singaporean indonesia
 indonesian hong kong york south north korea saudi arabia european union white house sri lanka los angeles
-san francisco nation kingdom west bank
+san francisco nation kingdom west bank trump administration
 """.split())
 
 
-def _story_words(title):
+_STORY_ALIASES = {"perkeso": "socso", "kwsp": "epf"}   # one body, two names
+_OUTLET_TAIL = re.compile(r"\s+[-|–—]\s+([^-|–—]{2,40})$")
+_SHORT_HYPHENATED = re.compile(r"\b[^\W\d_]{1,3}(?:-[^\W\d_]{1,3})+\b")   # AG-PP and A-G-PP are one word
+
+
+def _stem(word):
+    """Crude on purpose: escape/escaped/escaping and bill/bills must meet."""
+    if word.endswith("sses"):
+        word = word[:-2]
+    else:
+        for ending in ("ing", "ed", "es", "s"):
+            if word.endswith(ending) and not word.endswith("ss") and len(word) - len(ending) >= 3:
+                word = word[:-len(ending)]
+                break
+    return word[:-1] if len(word) > 4 and word.endswith("e") else word
+
+
+_COMMON_STORY_STEMS = frozenset(_stem(word) for word in _COMMON_STORY_WORDS)
+
+
+def _without_outlet(title):
+    """Drop a trailing " - Outlet" whichever outlet it is, so one wire story under two mastheads matches."""
+    text = _without_publisher(title)
+    tail = _OUTLET_TAIL.search(text)
+    if tail and len(tail.group(1).split()) <= 4 and not tail.group(1)[0].islower():
+        text = text[:tail.start()]
+    return _SHORT_HYPHENATED.sub(lambda hyphenated: hyphenated.group().replace("-", ""), text)
+
+
+@functools.lru_cache(maxsize=4096)
+def _story_key(title):
+    """(the headline as plain words, its distinctive words) for one headline."""
+    key = normalize_headline(_without_outlet(title))
     words = set()
-    for word in normalize_headline(title).split():
-        if word.endswith("sses"):
-            word = word[:-2]   # passes, losses
-        elif len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-            word = word[:-1]
-        if len(word) > 2 and not word.isdigit() and word not in _COMMON_STORY_WORDS:
-            words.add(word)
-    return words
+    for word in key.split():
+        word = _STORY_ALIASES.get(word, word)
+        stem = _stem(word)
+        if (len(stem) > 2 and not stem.isdigit()
+                and word not in _COMMON_STORY_WORDS and stem not in _COMMON_STORY_STEMS):
+            words.add(stem)
+    return key, frozenset(words)
+
+
+def _same_story(title, other):
+    key, words = _story_key(title)
+    other_key, other_words = _story_key(other)
+    if key == other_key and len(key.split()) >= 4:
+        return True   # the same headline under another outlet's name
+    shared = len(words & other_words)
+    return shared >= 2 and 10 * shared >= 3 * len(words | other_words)
 
 
 def story_is_full(title, records, now):
-    """True once STORY_LIMIT posts from the last day cover the same event as `title`.
+    """True once STORY_LIMIT posts from the last STORY_WINDOW cover the same event as `title`.
 
-    Two headlines are the same story when they share two distinctive words (names,
-    places, the thing that happened). A record without a timestamp was posted
-    during this run.
+    Two headlines are the same story when they differ only by outlet, or when they share
+    at least two distinctive words (names, places, the thing that happened) and those make
+    up 30% of all the distinctive words in the two headlines. Sharing a name alone is not
+    enough, and a follow-up that adds its own new facts has words the first one lacks.
+    A record without a timestamp was posted during this run.
     """
-    words = _story_words(title)
-    if len(words) < 2:
-        return False
-    day_ago = now - timedelta(days=1)
+    since = now - STORY_WINDOW
     links = {record.get("link") for record in records or ()
-             if (not record.get("created") or datetime.fromisoformat(record["created"]) >= day_ago)
-             and len(words & _story_words(record.get("title", ""))) >= 2}
+             if (not record.get("created") or datetime.fromisoformat(record["created"]) >= since)
+             and _same_story(title, record.get("title", ""))}
     return len(links) >= STORY_LIMIT

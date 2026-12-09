@@ -1070,7 +1070,7 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
                 published_str = pub_myt.strftime("%d %B %Y, %H:%M MYT" if is_parliament else "%d %B %Y")
                 date_iso = pub_myt.strftime("%Y-%m-%d")
 
-            # One big story brings a dozen headlines a day: post only the first few.
+            # One big story brings a dozen headlines from a dozen outlets: post only the first.
             if not is_parliament and story_is_full(source_title, history, now):
                 continue
 
