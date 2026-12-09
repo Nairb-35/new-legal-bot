@@ -466,17 +466,18 @@ def _same_story(title, other):
     if key == other_key and len(key.split()) >= 4:
         return True   # the same headline under another outlet's name
     shared = len(words & other_words)
-    return shared >= 2 and 10 * shared >= 3 * len(words | other_words)
+    union = len(words | other_words)
+    return (shared >= 2 and 10 * shared >= 3 * union) or (shared >= 3 and 4 * shared >= union)
 
 
 def story_is_full(title, records, now):
     """True once STORY_LIMIT posts from the last STORY_WINDOW cover the same event as `title`.
 
-    Two headlines are the same story when they differ only by outlet, or when they share
-    at least two distinctive words (names, places, the thing that happened) and those make
-    up 30% of all the distinctive words in the two headlines. Sharing a name alone is not
-    enough, and a follow-up that adds its own new facts has words the first one lacks.
-    A record without a timestamp was posted during this run.
+    Two headlines are the same story when they differ only by outlet, or when their
+    distinctive words (names, places, the thing that happened) overlap: two shared words
+    making up 30% of all the distinctive words in both headlines, or three making up 25%.
+    Sharing a name alone is not enough, and a follow-up that adds its own new facts has
+    words the first one lacks. A record without a timestamp was posted during this run.
     """
     since = now - STORY_WINDOW
     links = {record.get("link") for record in records or ()
