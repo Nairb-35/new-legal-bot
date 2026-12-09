@@ -10,19 +10,29 @@ concurrency:
   group: legal-news-bot
   cancel-in-progress: false
 
+# The bot reads and deletes the job and button files the webhook commits.
+permissions:
+  contents: write
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v3
-      - name: Set up Python
-        uses: actions/setup-python@v4
+      - uses: actions/checkout@v5
         with:
-          python-version: '3.10'
+          # The newest main, not the commit that triggered the run: a run that waited
+          # in the queue would otherwise redo jobs an earlier run already finished.
+          ref: main
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Install dependencies
         run: pip install feedparser requests deep-translator
       - name: Run script
         env:
           TELEGRAMBOTTOKEN: ${{ secrets.TELEGRAMBOTTOKEN }}
           NOTIONTOKEN: ${{ secrets.NOTIONTOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python bilingual_news.py
