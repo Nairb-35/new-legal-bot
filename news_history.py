@@ -25,7 +25,10 @@ def load_recent_news_history(post, database_id, headers, days=14):
                             for part in props.get("Name", {}).get("title", []))
             link = props.get("Source Link", {}).get("url") or ""
             if title and not title.startswith("🎬"):
-                records.append({"title": title, "link": link})
+                record = {"title": title, "link": link}
+                if page.get("created_time"):   # when it was posted: used to limit one story per day
+                    record["created"] = page["created_time"]
+                records.append(record)
         if not data.get("has_more"):
             return records
         cursor = data.get("next_cursor")
@@ -33,4 +36,7 @@ def load_recent_news_history(post, database_id, headers, days=14):
             raise RuntimeError("News history pagination incomplete; posting paused")
         cursors.add(cursor)
         payload = {**payload, "start_cursor": cursor}
-    raise RuntimeError("News history scan limit reached; posting paused")
+    # A very busy fortnight must not stop all posting. These are the newest records,
+    # and every article is still checked against Notion individually before posting.
+    print(f"News history capped at the newest {len(records)} articles")
+    return records
