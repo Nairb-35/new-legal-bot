@@ -487,6 +487,13 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
            re.findall(r"silence_start:\s*([\d.]+)[\s\S]*?silence_end:\s*([\d.]+)", sd)]
     def speaking(t): return not any(a <= t <= b for a, b in sil)
 
+    if not sentz:   # the voice service sent no timings: estimate them from sentence lengths
+        parts = [p for p in re.split(r"(?<=[.!?])\s+", script) if p]
+        total, t = sum(len(p) for p in parts), 0.0
+        for part in parts:
+            length = AUD * len(part) / total
+            sentz.append((part, t, length)); t += length
+
     rep(16, "Timing captions")
     caps = _caps(sentz)
     for i in range(len(caps)-1): caps[i][2] = caps[i+1][1]
@@ -546,7 +553,7 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
         (Oe if mouth_open else Ce).save(os.path.join(WORK, f"h{k:04d}.png"))
         if k % 12 == 0: rep(30 + 34*k/max(1, nf), "Animating host")
     subprocess.run([FF, "-y", "-framerate", str(HFPS), "-i", "h%04d.png", "-c:v", "qtrle", "head.mov",
-                    "-loglevel", "error"], cwd=WORK)
+                    "-loglevel", "error"], cwd=WORK, check=True)
     rep(66, "Host ready")
 
     starts = [0.0] + [sentz[i][1] for i in range(1, len(sentz))]
@@ -611,22 +618,26 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
             vf = "setsar=1"
         subprocess.run([FF, "-y", *inp, "-t", f"{dur:.3f}", "-vf", vf,
             "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "slow", "-tune", "animation", "-crf", "12",
-            seg, "-loglevel", "error"])
+            seg, "-loglevel", "error"], check=True)
         lines.append(f"file 's{i:02d}.mp4'")
         rep(66 + 26*(i+1)/max(1, len(sentz)), "Building backgrounds")
     open(os.path.join(WORK, "list.txt"), "w").write("\n".join(lines))
     subprocess.run([FF, "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "bg.mp4",
-                    "-loglevel", "error"], cwd=WORK)
+                    "-loglevel", "error"], cwd=WORK, check=True)
     rep(94, "Stitching")
 
     oy = 1920 - HEAD_H - 30
     rep(96, "Adding captions & audio")
+    # Telegram rejects bot uploads over 50 MB: cap the bitrate so any length fits in ~45 MB.
+    video_kbps = int(min(6000, 45 * 8000 / max(AUD, 1) - 192))
     subprocess.run([FF, "-y", "-i", "bg.mp4", "-i", os.path.join(WORK, "head.mov"), "-i", audio,
         "-filter_complex", (f"[0:v][1:v]overlay=x='8+4*sin(t*2.2)':y='{oy}+5*sin(t*2.8)':shortest=1,ass=subs.ass[v];"
                             "[2:a]highpass=f=75,acompressor=threshold=-18dB:ratio=3:attack=18:release=220,"
                             "loudnorm=I=-16:TP=-1.5:LRA=7[a]"),
         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        "-preset", "slow", "-tune", "animation", "-crf", "12", "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-        "-movflags", "+faststart", "-shortest", out_path, "-loglevel", "error"], cwd=WORK)
+        "-preset", "slow", "-tune", "animation", "-crf", "18",
+        "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps * 2}k",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-movflags", "+faststart", "-shortest", out_path, "-loglevel", "error"], cwd=WORK, check=True)
     rep(100, "Done")
     return out_path

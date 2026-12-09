@@ -8,6 +8,7 @@ import json
 import subprocess
 import threading
 import calendar
+import glob
 from html import unescape
 from html.parser import HTMLParser
 from itertools import zip_longest
@@ -15,7 +16,8 @@ from urllib.parse import quote_plus, urlparse
 from datetime import datetime, timezone, timedelta
 from deep_translator import GoogleTranslator
 from news_history import load_recent_news_history
-from news_policy import classify_geography, canonical_url, normalize_headline, is_duplicate
+from news_policy import (classify_geography, canonical_url, normalize_headline, is_duplicate, story_is_full,
+                         strip_publishers)
 
 # The bot borrows your existing LawGPT AI (Gemini via its proxy) to write a REAL,
 # article-specific LENS analysis + video script — no separate API key needed.
@@ -37,6 +39,7 @@ PARLIAMENT_SOURCES_FILE = os.path.join(os.path.dirname(__file__), "parliament_so
 # "page couldn't be found" LENS/Video buttons).
 NOTION_DATABASE_ID = "3b0ffaadad14803f8aa7e473024f8cb7"
 NOTION_DATABASE_URL = f"https://www.notion.so/{NOTION_DATABASE_ID}"
+MYT = timezone(timedelta(hours=8))  # Malaysia time (no daylight saving)
 
 # Several focused Google News RSS searches are more complete than one long
 # query. They remain free, cover English and Malay reporting, and include both
@@ -45,8 +48,12 @@ _GOOGLE_NEWS_MY = "https://news.google.com/rss/search?hl=en-MY&gl=MY&ceid=MY:en&
 
 
 def _google_news_my(query):
-    """Build an HTTP-safe Google News RSS URL from a readable query."""
-    return _GOOGLE_NEWS_MY + quote_plus(query)
+    """Build an HTTP-safe Google News RSS URL for the past day's matches.
+
+    "when:1d" goes first: Google ignores the tail of a long query. Without it the
+    results span years and only a handful are today's.
+    """
+    return _GOOGLE_NEWS_MY + quote_plus("when:1d " + query)
 
 
 _LOCAL_CONTEXT = (
@@ -63,6 +70,9 @@ LOCAL_FEED_URLS = [
     _google_news_my(_LOCAL_CONTEXT + " (court OR judge OR lawsuit OR appeal OR judgment OR sentence OR charged OR arrested OR police OR investigation OR inquest OR corruption) " + _LOCAL_SOURCES),
     _google_news_my(_LOCAL_CONTEXT + " (law OR bill OR parliament OR constitution OR regulation OR policy OR rights OR election OR cabinet OR minister) " + _LOCAL_SOURCES),
     _google_news_my("(Malaysia OR Putrajaya OR SPRM OR Parlimen) (mahkamah OR undang-undang OR RUU OR pertuduhan OR rayuan OR siasatan OR rasuah OR polis OR hak) (site:bernama.com OR site:bharian.com.my OR site:sinarharian.com.my OR site:astroawani.com OR site:malaysiakini.com)"),
+    # Big stories with a legal angle that often never say "court" or "law": killings,
+    # exam leaks and resits, bullying, scandals.
+    _google_news_my("(Malaysia OR Malaysian OR SPM) (murder OR killing OR bunuh OR bully OR rape OR abuse OR leak OR resit OR scandal) " + _LOCAL_SOURCES),
 ]
 
 # Backwards-compatible singular name for integrations and older tests.
@@ -100,32 +110,75 @@ NOTION_HEADERS = {
     "Notion-Version": "2022-06-28",
 }
 
-NON_LEGAL_TERMS = [
-    r'\btennis\b', r'\bbasketball\b', r'\bbadminton\b', r'\bfood court\b',
-    r'\bsports\b', r'\bmatch\b', r'\bchampion\b', r'\btournament\b', r'\bconcert\b',
-    r'0\+ articles', r'articles\)'
-]
+_JUNK_TERMS = re.compile(r"0\+ articles|articles\)")
+_LEISURE_TERMS = re.compile(r"\b(?:tennis|basketball|badminton|sports|match|champion|tournament|concert|"
+                            r"showbiz|thriller|movies?|films?|filem|box office|netflix|trailer)\b")
+_PLAYING_COURTS = re.compile(r"\b(?:food|tennis|basketball|badminton|squash|futsal|netball|volleyball|pickleball)[ -]courts?\b")
+# A sports or entertainment word does not disqualify a story with one of these.
+_STRONG_LEGAL_TERMS = re.compile(r"\b(?:courts?|lawsuits?|parliament|dewan rakyat|dewan negara|bill|charged|mahkamah)\b")
+# Whole words only: bare substrings let "billion", "bright", "administer" and
+# "charger" count as legal news.
+_LEGAL_TERMS = re.compile(r"\b(?:" + "|".join((
+    r"courts?", r"courtrooms?", r"courthouse", r"laws?", r"lawyers?", r"lawmakers?",
+    r"lawful(?:ly)?", r"lawsuits?", r"suits?", r"sue[sd]?", r"suing", r"legal\w*",
+    r"illegal(?:ly)?", r"legislat\w*", r"judges?", r"judiciary", r"judicial",
+    r"judge?ments?", r"magistrates?", r"justice", r"tribunals?", r"bar council",
+    # Not a bill you pay.
+    r"(?<!electricity )(?<!water )(?<!utility )(?<!phone )(?<!hospital )(?<!medical )(?<!power )(?<!energy )bills?",
+    r"royal assent", r"malaysian bar", r"bid to challenge", r"syndicates?", r"public accounts committee",
+    r"pac(?!-)", r"enact(?:s|ed|ment|ments)?", r"statut\w*",
+    r"constitution\w*", r"amend(?:s|ed|ing|ment|ments)?", r"policy", r"policies",
+    r"attorney[ -]general", r"district attorney", r"prosecut\w*", r"verdicts?",
+    # Not "Dewan Rakyat" or "MPs" on their own: that lets in every daily agenda round-up.
+    r"parliament\w*", r"politic\w*",
+    r"ministers?", r"ministerial", r"cabinet", r"elections?", r"electoral",
+    r"police(?:man|men|woman)?", r"cops", r"investigat\w*", r"probe[sd]?", r"probing",
+    r"appeal(?:s|ed|ing)?", r"convict(?:s|ed|ion|ions)?", r"sentenc\w*", r"acquit\w*",
+    r"arrest(?:s|ed|ing)?", r"charged", r"charges", r"indict\w*", r"accused",
+    r"alleg(?:es?|ed|edly|ations?)", r"remand(?:ed)?", r"detain(?:s|ed|ees?)?",
+    r"detention", r"custody", r"bail", r"jail(?:s|ed)?", r"prisons?", r"fined",
+    r"penalt(?:y|ies)", r"offen[cs]es?", r"crimes?", r"criminal\w*", r"murder\w*",
+    r"fraud\w*", r"scam(?:s|med|mers?)?", r"brib\w*", r"graft", r"corrupt(?:ion|ed)?",
+    r"smuggl\w*", r"traffick\w*", r"contempt",
+    r"testimony", r"testif\w*", r"guilty", r"on trial", r"stand(?:s|ing)? trial",
+    r"trial (?:of|for|over|begins|starts|date|judge)", r"regulat\w*", r"rights",
+    r"right to", r"inquest\w*", r"inquir(?:y|ies)", r"royal commission", r"rci",
+    r"macc", r"sprm", r"enforcement", r"ordinances?", r"gazette[sd]?", r"bans?",
+    r"banned", r"sanctions?", r"deport\w*", r"extradit\w*", r"syariah", r"shariah",
+    r"ruled", r"rulings?(?!\s+(?:part(?:y|ies)|bloc|coalition|government|alliance))",r"impeach\w*", r"referendum", r"treaty", r"whistle-?blow\w*",
+    # Big stories with a legal angle that need no courtroom word: violence, abuse,
+    # exam leaks. Not "killed" (mostly road accidents) or "bunuh diri" (suicide).
+    r"killings?(?!\s+(?:\d|at least|about|dozens|scores|hundreds|several|more|one|two|three|four|five|six|seven|eight|nine|ten))",
+    r"stabb(?:ed|ing|ings)", r"shot dead", r"gunshot", r"slain", r"homicide",
+    r"(?:hacked|beaten|slashed) to death", r"strangled", r"rape[sd]?", r"raping",
+    r"assaulted", r"abuse[sd]?", r"harass\w*", r"bully\w*", r"bullied", r"kidnap\w*",
+    r"abduct\w*", r"scandals?", r"claim(?:s|ed) trial", r"re-?sit(?:s|ting)?",
+    r"(?:spm|stpm|exam\w*) retakes?", r"retak(?:e|ing) (?:the )?(?:spm|stpm|exam\w*|papers?)",
+    r"(?:spm|stpm|exam|examination|paper|question|data)s?(?: \w+)? leak(?:s|ed|ing)?",
+    r"leaked(?: \w+){0,2} papers?",
+    # Bahasa Malaysia
+    r"mahkamah", r"undang-undang", r"parlimen", r"pertuduhan", r"didakwa", r"dituduh",
+    r"dakwaan", r"rayuan", r"siasatan", r"disiasat", r"rasuah", r"polis", r"ditahan",
+    r"tahanan", r"hukuman", r"penjara", r"jenayah", r"peguam", r"saman",
+    r"perlembagaan", r"pilihan raya", r"ruu",
+    r"(?:di|mem|pem|ter)?bunuh(?:an)?(?!\s+diri)", r"(?:di)?tembak", r"(?:di)?tikam(?:an)?",
+    r"(?:di)?reman", r"dipenjara\w*", r"sebatan", r"(?:di)?buli", r"(?:di)?rogol",
+    r"(?:di)?culik", r"(?:soalan|kertas)(?: \w+){0,2} bocor", r"skandal",
+)) + r")\b")
 
 
 # ---------------------------------------------------------------------------
-# Classification & rating (unchanged logic)
+# Classification & rating
 # ---------------------------------------------------------------------------
 def is_genuinely_legal_or_political(title, summary):
-    text = f"{title} {summary}".lower()
-    if any(re.search(term, text) for term in NON_LEGAL_TERMS):
+    # Outlet names are not article wording ("Malaysia Gazette" is not a gazette).
+    text = f"{strip_publishers(title)} {strip_publishers(summary)}".lower()
+    text = _PLAYING_COURTS.sub(" ", text)
+    if _JUNK_TERMS.search(text):
         return False
-    keywords = [
-        r'court', r'law', r'parliament', r'judge', r'bill', r'policy',
-        r'attorney general', r'constitution', r'legal', r'prosecutor', r'verdict',
-        r'statute', r'judicial', r'amendment', r'bar council', r'tribunal', r'police',
-        r'investigation', r'politics', r'political', r'minister', r'cabinet', r'election',
-        r'lawsuit', r'appeal', r'judgment', r'conviction', r'sentenc', r'arrest',
-        r'charged?', r'regulat', r'rights?', r'inquest', r'corruption', r'macc',
-        r'enforcement', r'ordinance', r'gazette', r'royal commission',
-        r'mahkamah', r'undang-undang', r'parlimen', r'pertuduhan', r'rayuan',
-        r'siasatan', r'rasuah', r'polis', r'perlembagaan', r'pilihan raya', r'\bruu\b'
-    ]
-    return any(re.search(kw, text) for kw in keywords)
+    if _LEISURE_TERMS.search(text) and not _STRONG_LEGAL_TERMS.search(text):
+        return False
+    return bool(_LEGAL_TERMS.search(text))
 
 
 def get_importance_rating(title, summary):
@@ -383,10 +436,45 @@ def ai_lens(title, summary, section="local"):
         a, b = text.find("{"), text.rfind("}")
         if a < 0 or b <= a:
             return None
-        return json.loads(text[a:b + 1])
+        return _normalise_analysis(json.loads(text[a:b + 1]))
     except Exception as ex:
         print("AI analysis exception:", ex)
         return None
+
+
+def _as_dict(value):
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _as_list(value):
+    if isinstance(value, list):
+        return value
+    return [value] if isinstance(value, str) and value.strip() else []
+
+
+def _normalise_analysis(data):
+    """Force the model's JSON into the shapes the page and post builders expect.
+
+    A string where an object or list belongs used to crash the builders, so the
+    same article was skipped on every run. Returns None if nothing is usable.
+    """
+    if not isinstance(data, dict):
+        return None
+    a = dict(data)
+    for key in ("lens", "ratings", "brief", "breakdown", "certainty", "interview", "learn_more", "video"):
+        a[key] = _as_dict(a.get(key))
+    a["areas"] = [str(x) for x in _as_list(a.get("areas"))]
+    a["lens"]["label"] = str(a["lens"].get("label") or "")
+    a["interview"]["followups"] = _as_list(a["interview"].get("followups"))
+    video = a["video"]
+    for key in ("hooks", "hashtags", "broll"):
+        video[key] = [str(x) for x in _as_list(video.get(key))]
+    video["beats"] = [beat for beat in _as_list(video.get("beats")) if isinstance(beat, dict)]
+    if not isinstance(video.get("script"), str):
+        video["script"] = ""
+    if not (a["brief"] or a["lens"]["label"] or video["script"]):
+        return None
+    return a
 
 
 def ai_explainer(topic):
@@ -425,7 +513,12 @@ def ai_explainer(topic):
         a, b = text.find("{"), text.rfind("}")
         if a < 0 or b <= a:
             return None
-        return json.loads(text[a:b + 1])
+        data = json.loads(text[a:b + 1])
+        if not isinstance(data, dict) or not isinstance(data.get("script"), str):
+            return None
+        data["title"] = str(data.get("title") or "")
+        data["broll"] = [str(x) for x in _as_list(data.get("broll"))]
+        return data
     except Exception as ex:
         print("ai_explainer exception:", ex)
         return None
@@ -611,36 +704,20 @@ def push_to_notion(title_en, title_bm, link, date_str, date_iso, importance_star
         print("Error: NOTIONTOKEN environment variable is missing.")
         return None
 
-    url = "https://api.notion.com/v1/pages"
     if analysis:
         children_blocks = build_blocks(title_en, title_bm, link, date_str, importance_stars, analysis)
     else:
+        # No filler here: a generic template would claim things the article never said
+        # (and called every story, foreign ones included, a Malaysian issue).
         children_blocks = [
-        {"object": "block", "type": "heading_1", "heading_1": {"rich_text": [{"type": "text", "text": {"content": f"📰 {title_en[:200]}"}}]}},
-        {"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"🇲🇾 {title_bm[:200]}"}}]}},
-        {"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"📅 Date: {date_str} | Importance: {importance_stars}"}}]}},
-        {"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"🔗 Article URL: {link}"}}]}},
-
-        {"object": "block", "type": "heading_2", "heading_2": {"rich_text": [{"type": "text", "text": {"content": "🎬 Short-Form Educational Video Script (45–90s)"}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": f"🪝 Hook (0–5s): Did you know about this major update regarding {title_en[:100]}?"}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": f"📰 News (5–25s): Breaking legal/political developments reported on {date_str}."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "⚖️ Why It Matters (25–50s): Statutory impact, fundamental rights, and political significance."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "🧠 Key Takeaway (50–70s): Essential insight for law students and the public."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "🎤 Closing (70–90s): Follow for more Malaysian legal and political news analysis!"}}]}},
-
-        {"object": "block", "type": "heading_2", "heading_2": {"rich_text": [{"type": "text", "text": {"content": "⚖️ LENS+ Law School Interview Analysis"}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "L — Legal Issue: Main constitutional, criminal, political, or statutory issue."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "E — Explanation & Context: Facts summary and legal background."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "N — Necessary Legal Questions: Unresolved legal ambiguities & statutory gaps."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "S — Stakeholders & Significance: Impact on judiciary, public interest, and government."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "+ Personal Reasoned View: Balanced, mature legal opinion for an interview."}}]}},
-
-        {"object": "block", "type": "heading_2", "heading_2": {"rich_text": [{"type": "text", "text": {"content": "🎯 Interview Answer & Follow-up Q&A"}}]}},
-        {"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"🎤 60-Second Spoken Answer: 'A key issue in Malaysia is {title_en[:150]}. This raises important constitutional and statutory questions regarding...'"}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "❓ 3 Follow-up Q&As: 1) Statutory basis? 2) Balancing competing rights? 3) Reform recommendations?"}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "📚 5 Key Legal Terms: Statutory Interpretation, Judicial Review, Locus Standi, Ultra Vires, Ratio Decidendi."}}]}},
-        {"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": "🎯 Interview Tips: Demonstrates legal awareness, critical thinking under Articles 5/8/10, and balanced reasoning."}}]}},
-    ]
+            _h1(f"📰 {title_en[:190]}"),
+            _p(f"🇲🇾 {title_bm[:190]}"),
+            _p(f"📅 {date_str}   |   {importance_stars}"),
+            _p(f"🔗 Article URL: {link}"),
+            _divider(),
+            _p("The AI analysis was unavailable when this story was posted, so there is no "
+               "LENS brief or video script for it. Please read the original article."),
+        ]
 
     return _create_page(title_en, link, date_iso, children_blocks)
 
@@ -689,6 +766,56 @@ def _esc(t):
     return str(t or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _clip(value, limit):
+    """Shorten raw text BEFORE escaping. Cutting the finished HTML could split a tag
+    or entity, which makes Telegram reject the whole message."""
+    text = str(value or "")
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _deliver(payload, label="Telegram Send Status:"):
+    """Send one news post. False means it did not go out and should be retried later.
+
+    True also covers a rejection of this particular message (bad link or markup),
+    where retrying could never succeed.
+    """
+    for attempt in range(3):
+        res = tg("sendMessage", payload)
+        if res is None:
+            return False
+        print(label, res.status_code)
+        if res.status_code == 200:
+            return True
+        try:
+            body = res.json()
+            description = str(body.get("description", ""))
+            retry_after = int((body.get("parameters") or {}).get("retry_after", 5))
+        except Exception:
+            description, retry_after = "", 5
+        if res.status_code == 429 and attempt < 2:
+            time.sleep(min(retry_after, 60) + 1)
+            continue
+        print("Telegram rejected the message:", description[:200])
+        return res.status_code == 400 and bool(
+            re.search(r"can't parse|button_|url|too long", description, re.I))
+    return False
+
+
+def _archive_page(page_url):
+    """Archive the Notion record of a post that never reached Telegram, so the next
+    run treats the story as new instead of silently losing it."""
+    page_id = _page_id(page_url)
+    if not page_id:
+        return
+    try:
+        res = requests.patch(f"https://api.notion.com/v1/pages/{page_id}", json={"archived": True},
+                             headers=NOTION_HEADERS, timeout=30)
+        if res.status_code != 200:
+            print("Notion archive error:", res.status_code, res.text[:200])
+    except Exception as e:
+        print("Notion archive exception:", e)
+
+
 def push_parliament_to_notion(source_title, excerpt, link, published_str, date_iso, section):
     """Archive the original RTM source for deduplication, without generated claims."""
     if not NOTION_TOKEN or not is_official_rtm_url(link):
@@ -709,7 +836,7 @@ def send_parliament_message(source_title, excerpt, published_str, link, section)
     thread_id = news_thread_id(section)
     if not thread_id or not source_title or not is_official_rtm_url(link):
         print(f"Parliament source/topic not verified — not sending: {section}")
-        return
+        return False
     source = parliament_sources()[section]
     lines = [
         f"🏛 <b>{_esc(source['name'])}</b>",
@@ -730,10 +857,7 @@ def send_parliament_message(source_title, excerpt, published_str, link, section)
     # Saved General topic id 1 is addressed by omitting message_thread_id.
     if thread_id != 1:
         payload["message_thread_id"] = thread_id
-    res = tg("sendMessage", payload)
-    if res is not None:
-        print("Telegram Parliament Send Status:", res.status_code)
-    return res
+    return _deliver(payload, "Telegram Parliament Send Status:")
 
 
 def send_news_message(title_en, title_bm, published_str, importance_stars, notion_url, link,
@@ -745,7 +869,7 @@ def send_news_message(title_en, title_bm, published_str, importance_stars, notio
     # Progressive disclosure: the concise 2-3 min read lives in the Telegram
     if not thread_id:
         print(f'News destination missing; not sending to another topic: {section}')
-        return
+        return False
     # message itself (snapshot + lens + 60-second read + ratings); the buttons
     # deep-link to the full Notion page for interview prep / video / deep analysis.
     a = analysis or {}
@@ -756,26 +880,26 @@ def send_news_message(title_en, title_bm, published_str, importance_stars, notio
 
     lines = []
     if title_en:
-        lines.append(f"🇬🇧 <b>{_esc(title_en)}</b>")
+        lines.append(f"🇬🇧 <b>{_esc(_clip(title_en, 400))}</b>")
         if title_bm:
-            lines.append(f"🇲🇾 <i>{_esc(title_bm)}</i>")
+            lines.append(f"🇲🇾 <i>{_esc(_clip(title_bm, 400))}</i>")
     elif title_bm:
-        lines.append(f"🇲🇾 <b>{_esc(title_bm)}</b>")
+        lines.append(f"🇲🇾 <b>{_esc(_clip(title_bm, 400))}</b>")
     else:
-        lines.append(f"📰 <b>{_esc(source_title)}</b>")
-    if lens_label:
-        lines.append(f"{lens_emoji} <b>Legal Lens:</b> {_esc(lens_label)}")
+        lines.append(f"📰 <b>{_esc(_clip(source_title, 400))}</b>")
+    if lens.get("label"):
+        lines.append(f"{lens_emoji} <b>Legal Lens:</b> {_esc(_clip(lens_label, 60))}")
     lines.append(f"📅 {_esc(published_str)}")
 
     if brief.get("facts") or brief.get("statute") or brief.get("importance"):
         lines.append("")
         lines.append("⚡ <b>60-Second Read</b>")
         if brief.get("facts"):
-            lines.append(f"📋 <b>Facts:</b> {_esc(brief.get('facts'))}")
+            lines.append(f"📋 <b>Facts:</b> {_esc(_clip(brief.get('facts'), 900))}")
         if brief.get("statute"):
-            lines.append(f"📜 <b>Statute:</b> {_esc(brief.get('statute'))}")
+            lines.append(f"📜 <b>Statute:</b> {_esc(_clip(brief.get('statute'), 500))}")
         if brief.get("importance"):
-            lines.append(f"⭐ <b>Importance:</b> {_esc(brief.get('importance'))}")
+            lines.append(f"⭐ <b>Importance:</b> {_esc(_clip(brief.get('importance'), 900))}")
 
     if r:
         lines.append("")
@@ -788,15 +912,13 @@ def send_news_message(title_en, title_bm, published_str, importance_stars, notio
     else:
         lines.append(f"⭐ <b>Importance:</b> {_esc(importance_stars)}")
 
-    message = "\n".join(lines)[:3900]
-    kb = [
-        [
-            {"text": "🎓 Interview & Deep Analysis", "url": notion_url},
-            {"text": "🎬 Video Script", "url": video_url or notion_url},
-        ],
-    ]
+    message = "\n".join(lines)
+    # Without an AI analysis there is no brief or video script to link to.
+    kb = [[{"text": "🎓 Interview & Deep Analysis" if analysis else "🗂 Saved in Notion", "url": notion_url}]]
+    if video_url:
+        kb[0].append({"text": "🎬 Video Script", "url": video_url})
     vid_id = _page_id(video_url)
-    if vid_id:
+    if vid_id and (a.get("video") or {}).get("script"):
         # Tap → the bot renders the AI video and sends it back here (takes a few min).
         kb.append([{"text": "🎥 Make AI Video (tap & wait)", "callback_data": f"v:{vid_id}"}])
     kb.append([{"text": "🔗 Baca Artikel / Read Article", "url": link}])
@@ -813,9 +935,7 @@ def send_news_message(title_en, title_bm, published_str, importance_stars, notio
     # applies when General has been renamed to Dewan Rakyat.
     if thread_id and thread_id != 1:
         payload["message_thread_id"] = thread_id
-    res = tg("sendMessage", payload)
-    if res is not None:
-        print("Telegram Send Status:", res.status_code)
+    return _deliver(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -916,11 +1036,17 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
                for batch in zip_longest(*queues.values())
                for section, candidate in zip(queues, batch) if candidate is not None]
 
+    failed_sections = set()  # destinations that refused a post during this run
+
     for section, (entry, source_title, summary) in entries:
         try:
             if posted_count >= max_posts:
                 break
-            if section_counts[section] >= section_limits[section]:
+            if section_counts[section] >= section_limits[section] or section in failed_sections:
+                continue
+            # Check the destination first: no AI call or Notion page for a post
+            # that has nowhere to go.
+            if not news_thread_id(section):
                 continue
             link = entry.link
 
@@ -931,20 +1057,22 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
             if not key or key in seen_this_run or canonical_url(link) in seen_links or is_duplicate(source_title, link, history):
                 continue
 
-            # Time window + date
+            # Time window + date. Dates are Malaysian: in UTC, a story published
+            # before 8am would be shown and saved as the previous day.
             is_parliament = section in PARLIAMENT_SECTIONS
-            date_iso = None if is_parliament else now.strftime("%Y-%m-%d")
+            date_iso = None if is_parliament else now.astimezone(MYT).strftime("%Y-%m-%d")
             published_str = "Tarikh penerbitan tidak dinyatakan" if is_parliament else "Today"
             if getattr(entry, 'published_parsed', None):
                 pub = datetime.fromtimestamp(calendar.timegm(entry.published_parsed), tz=timezone.utc)
                 if now - pub > timedelta(minutes=minutes_window):
                     continue
-                published_str = pub.strftime("%d %B %Y")
-                date_iso = pub.strftime("%Y-%m-%d")
-                if is_parliament:
-                    pub_myt = pub.astimezone(timezone(timedelta(hours=8)))
-                    published_str = pub_myt.strftime("%d %B %Y, %H:%M MYT")
-                    date_iso = pub_myt.strftime("%Y-%m-%d")
+                pub_myt = pub.astimezone(MYT)
+                published_str = pub_myt.strftime("%d %B %Y, %H:%M MYT" if is_parliament else "%d %B %Y")
+                date_iso = pub_myt.strftime("%Y-%m-%d")
+
+            # One big story brings a dozen headlines a day: post only the first few.
+            if not is_parliament and story_is_full(source_title, history, now):
+                continue
 
             # Persistent de-dupe against Notion (fixes the repeats)
             if already_in_notion(source_title, link):
@@ -963,7 +1091,10 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
                 importance_stars = get_importance_rating(source_title, summary)
                 title_en, title_bm = bilingual_titles(source_title)
                 saved_title = title_en or source_title
-                if saved_title != source_title and (is_duplicate(saved_title, link, history) or already_in_notion(saved_title, link)):
+                # Checked again in English, so Malay coverage of the same story counts too.
+                if saved_title != source_title and (is_duplicate(saved_title, link, history)
+                                                    or story_is_full(saved_title, history, now)
+                                                    or already_in_notion(saved_title, link)):
                     seen_this_run.add(key)
                     seen_links.add(canonical_url(link))
                     continue
@@ -975,20 +1106,30 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
                 continue
 
             # Separate page for the video script so its Telegram button opens the
-            # video (not the analysis). Best-effort: if it fails, the video button
-            # falls back to the analysis page.
+            # video (not the analysis). Best-effort: if it fails, there is simply
+            # no video button.
             if not is_parliament:
-                video_url = push_video_to_notion(saved_title, title_bm or "Terjemahan tidak tersedia.", link,
-                                                published_str, date_iso, analysis)
+                try:
+                    video_url = push_video_to_notion(saved_title, title_bm or "Terjemahan tidak tersedia.",
+                                                     link, published_str, date_iso, analysis)
+                except Exception as exc:
+                    print(f"Video page failed: {exc}")
+
+            delivered = send_news_message(title_en, title_bm, published_str, importance_stars, notion_url, link,
+                                          analysis, video_url, section=section, source_title=source_title,
+                                          source_excerpt=summary)
+            if delivered is False:
+                print(f"Telegram delivery failed — will retry next run: {source_title}")
+                _archive_page(notion_url)
+                _archive_page(video_url)
+                failed_sections.add(section)
+                continue
 
             seen_this_run.add(key)
             seen_links.add(canonical_url(link))
             history.append({'title': source_title, 'link': link})
             if not is_parliament and saved_title != source_title:
                 history.append({'title': saved_title, 'link': link})
-            send_news_message(title_en, title_bm, published_str, importance_stars, notion_url, link,
-                              analysis, video_url, section=section, source_title=source_title,
-                              source_excerpt=summary)
             posted_count += 1
             section_counts[section] += 1
             time.sleep(1)  # be gentle with Telegram rate limits
@@ -1027,32 +1168,85 @@ def parse_date_query(text):
 
 
 def query_notion_by_date(date_iso):
+    """Articles saved under a date, each with its analysis and video-script pages.
+
+    Returns None if Notion could not be read, which is not the same as "no news".
+    """
     if not NOTION_TOKEN:
-        return []
+        return None
     url = f"https://api.notion.com/v1/databases/{NOTION_DATABASE_ID}/query"
-    payload = {"page_size": 25, "filter": {"property": "Date", "date": {"equals": date_iso}}}
+    payload = {"page_size": 100, "filter": {"property": "Date", "date": {"equals": date_iso}}}
+    pages = []
     try:
-        res = requests.post(url, json=payload, headers=NOTION_HEADERS, timeout=30)
-        if res.status_code != 200:
-            print("Notion date query error:", res.status_code, res.text[:300])
-            return []
-        out = []
-        for pg in res.json().get("results", []):
-            props = pg.get("properties", {})
-            name = "".join(rt.get("plain_text", "") for rt in props.get("Name", {}).get("title", []))
-            src = props.get("Source Link", {}).get("url")
-            out.append({"title": name or "(untitled)", "link": src, "page": pg.get("url")})
-        return out
+        for _ in range(3):
+            res = requests.post(url, json=payload, headers=NOTION_HEADERS, timeout=30)
+            if res.status_code != 200:
+                print("Notion date query error:", res.status_code, res.text[:300])
+                return None
+            data = res.json()
+            for pg in data.get("results", []):
+                props = pg.get("properties", {})
+                name = "".join(rt.get("plain_text", "") for rt in props.get("Name", {}).get("title", []))
+                pages.append((name or "(untitled)", props.get("Source Link", {}).get("url"), pg.get("url")))
+            if not data.get("has_more") or not data.get("next_cursor"):
+                break
+            payload["start_cursor"] = data["next_cursor"]
     except Exception as e:
         print("Date query exception:", e)
-        return []
+        return None
+    # Each article has a second "🎬" page for its script: attach it, don't list it twice.
+    videos = {link: page for name, link, page in pages if name.startswith("🎬") and link}
+    return [{"title": name, "link": link, "page": page, "video": videos.get(link)}
+            for name, link, page in pages if not name.startswith("🎬")]
 
 
-def _send(chat_id, text, buttons=None):
+def _send(chat_id, text, buttons=None, thread=None):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
     if buttons:
         payload["reply_markup"] = {"inline_keyboard": buttons}
+    # Saved General topic id 1 is addressed by omitting message_thread_id.
+    if thread and int(thread) != 1:
+        payload["message_thread_id"] = int(thread)
     tg("sendMessage", payload)
+
+
+def _link(url, label):
+    return f'<a href="{_esc(url).replace(chr(34), "&quot;")}">{_esc(label)}</a>'
+
+
+def run_search(chat_id, query, thread=None):
+    """Answer /search <date> with the articles saved under that date."""
+    date_iso = parse_date_query(query)
+    if not date_iso:
+        _send(chat_id, "Send a date like <code>/search 2026-07-15</code> or <code>/search 15 July 2026</code>.",
+              thread=thread)
+        return
+    pretty = datetime.strptime(date_iso, "%Y-%m-%d").strftime("%d %B %Y")
+    results = query_notion_by_date(date_iso)
+    if results is None:
+        _send(chat_id, "⚠️ I couldn't reach the news archive just now. Please try again in a few minutes.",
+              thread=thread)
+        return
+    if not results:
+        _send(chat_id, f"📭 No saved articles found for <b>{pretty}</b>.", thread=thread)
+        return
+    entries = []
+    for number, item in enumerate(results[:30], 1):
+        title = _clip(item["title"], 250)
+        links = []
+        if item["page"]:
+            links.append(_link(item["page"], "Analysis"))
+        if item["video"]:
+            links.append(_link(item["video"], "Video script"))
+        headline = _link(item["link"], title) if item["link"] else _esc(title)
+        entries.append(f"{number}. {headline}" + (f"\n     {' · '.join(links)}" if links else ""))
+    shown = f" (showing the first {len(entries)})" if len(results) > len(entries) else ""
+    header = f"🗂 <b>{len(results)} article(s) on {pretty}</b>{shown}"
+    # A few combined messages, so a busy day does not hit Telegram's rate limit.
+    for start in range(0, len(entries), 10):
+        block = entries[start:start + 10]
+        _send(chat_id, "\n\n".join(([header] if start == 0 else []) + block), thread=thread)
+        time.sleep(1)
 
 
 # ---------------------------------------------------------------------------
@@ -1130,11 +1324,24 @@ def _send_get_id(chat_id, text, reply_to=None):
         return None
 
 
-def _edit(chat_id, message_id, text):
+def _edit(chat_id, message_id, text, controls=None):
     if message_id is None:
         return
-    tg("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text,
-                           "parse_mode": "HTML", "disable_web_page_preview": True})
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
+               "parse_mode": "HTML", "disable_web_page_preview": True}
+    # Telegram removes a message's buttons on edit unless they are sent again.
+    if controls:
+        payload["reply_markup"] = controls
+    tg("editMessageText", payload)
+
+
+def _controls(cancel_id, paused=False):
+    """The ⏸/▶️ and ✖ buttons under a progress message (same as the webhook's)."""
+    if not cancel_id:
+        return None
+    toggle = ({"text": "▶️ Resume", "callback_data": f"r:{cancel_id}"} if paused
+              else {"text": "⏸ Pause", "callback_data": f"p:{cancel_id}"})
+    return {"inline_keyboard": [[toggle, {"text": "✖ Cancel", "callback_data": f"x:{cancel_id}"}]]}
 
 
 def _send_video(chat_id, path, caption="", reply_to=None, message_thread_id=None):
@@ -1154,16 +1361,19 @@ def _send_video(chat_id, path, caption="", reply_to=None, message_thread_id=None
         return None
 
 
-class _Cancelled(Exception):
-    pass
+class _Cancelled(BaseException):
+    """Not an Exception on purpose: the renderer ignores errors from its progress
+    callback, which also swallowed this and made ✖ Cancel do nothing."""
 
 
 _GH_TOK = None
 _GH_TOK_READ = False
 def _gh_token():
-    """Pull the token actions/checkout persisted in git config, so flag checks are
-    AUTHENTICATED (5000/hr) rather than unauthenticated (60/hr)."""
+    """The workflow's token (or the one actions/checkout persisted in git config), so
+    GitHub calls are AUTHENTICATED (5000/hr) rather than unauthenticated (60/hr)."""
     global _GH_TOK, _GH_TOK_READ
+    if BOT_GH_TOKEN or os.getenv("GITHUB_TOKEN"):
+        return BOT_GH_TOKEN or os.getenv("GITHUB_TOKEN")
     if not _GH_TOK_READ:
         _GH_TOK_READ = True
         try:
@@ -1189,7 +1399,7 @@ def _record_background_usage(video_sequence, sources):
     """
     if not video_sequence or not sources:
         return False
-    token = BOT_GH_TOKEN or _gh_token()
+    token = _gh_token()
     if not token:
         print("background history: no GitHub token; sequence transform still active")
         return False
@@ -1239,13 +1449,18 @@ def _record_background_usage(video_sequence, sources):
     return False
 
 
+def _gh_headers():
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "lawbot"}
+    token = _gh_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def _flag_exists(name):
     try:
-        hdr = {"Accept": "application/vnd.github+json", "User-Agent": "lawbot"}
-        tok = _gh_token()
-        if tok:
-            hdr["Authorization"] = f"Bearer {tok}"
-        r = requests.get(f"https://api.github.com/repos/{BOT_REPO}/contents/{name}?ref=main", headers=hdr, timeout=8)
+        r = requests.get(f"https://api.github.com/repos/{BOT_REPO}/contents/{name}?ref=main",
+                         headers=_gh_headers(), timeout=8)
         return r.status_code == 200
     except Exception:
         return False
@@ -1290,6 +1505,7 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
         mid = _send_get_id(chat_id,
                            f"🎬 <b>Making AI video</b> for:\n“{lab}”\n\n{bar(0)}  0%\n<i>Starting…</i>",
                            reply_to)
+    controls = _controls(cancel_id)
     state = {"pct": -100, "t": 0.0}
 
     def on_progress(pct, lbl):
@@ -1302,10 +1518,12 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
             if _is_cancelled(cancel_id):
                 raise _Cancelled()
             if waited == 0:
-                _edit(chat_id, mid, f"⏸ <b>Paused</b> — “{lab}” at {int(pct)}%.\nTap ▶️ Resume to continue.")
+                _edit(chat_id, mid, f"⏸ <b>Paused</b> — “{lab}” at {int(pct)}%.\nTap ▶️ Resume to continue.",
+                      _controls(cancel_id, paused=True))
             time.sleep(4)
             waited += 4
             if waited >= 600:   # auto-resume after 10 min
+                _delete_repo_file(f"pause_{cancel_id}.flag")   # or it would pause again at once
                 break
         if waited > 0:
             state["pct"] = -100   # force a fresh progress edit now that we've resumed
@@ -1315,13 +1533,17 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
         if pct >= 100 or (pct - state["pct"] >= 4 and now - state["t"] >= 1.6):
             state["pct"] = pct
             state["t"] = now
-            _edit(chat_id, mid, f"🎬 <b>Making AI video</b> for:\n“{lab}”\n\n{bar(pct)}  {pct}%\n<i>{_esc(lbl or 'Rendering')}…</i>")
+            _edit(chat_id, mid, f"🎬 <b>Making AI video</b> for:\n“{lab}”\n\n{bar(pct)}  {pct}%\n<i>{_esc(lbl or 'Rendering')}…</i>",
+                  controls)
 
     try:
-        _edit(chat_id, mid, f"🎬 <b>Making AI video</b> for:\n“{lab}”\n\n{bar(0)}  0%\n<i>Warming up the render engine…</i>")
+        _edit(chat_id, mid, f"🎬 <b>Making AI video</b> for:\n“{lab}”\n\n{bar(0)}  0%\n<i>Warming up the render engine…</i>",
+              controls)
         _ensure_video_deps()
         import video_maker
         out = os.path.join(os.getcwd(), "ai_short.mp4")
+        if os.path.exists(out):   # never send the previous job's video if this one fails
+            os.remove(out)
         use_toon = _toon_on() if toon is None else toon
         used_backgrounds = []
         video_maker.render(title or "Malaysian Law", script, broll, out,
@@ -1342,55 +1564,83 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
     except Exception as e:
         import traceback
         traceback.print_exc()
-        _edit(chat_id, mid, f"⚠️ Sorry, the video render failed for “{lab}”: {str(e)[:150]}")
+        _edit(chat_id, mid, f"⚠️ Sorry, the video render failed for “{lab}”: {_esc(str(e)[:150])}")
+    finally:
+        if cancel_id:   # clear this job's button flags from the repo
+            for name in (f"cancel_{cancel_id}.flag", f"pause_{cancel_id}.flag"):
+                if _flag_exists(name):
+                    _delete_repo_file(name)
 
 
-# ---- webhook job queue: the Vercel webhook writes job.json + triggers a run ----
+# ---- webhook job queue: the Vercel webhook writes jobs/*.json + triggers a run ----
 def _delete_repo_file(path):
-    """Remove a file from the repo so a job never re-runs on the next cron. Uses
-    the checkout's own git credentials (actions/checkout persists a token), so no
-    extra token needs to be exposed to the Actions environment."""
-    if not os.path.exists(path):
-        return
-    try:
-        subprocess.run(["git", "rm", "-f", "--quiet", path], check=False)
-        subprocess.run(["git", "-c", "user.email=bot@users.noreply.github.com",
-                        "-c", "user.name=news-bot", "commit", "-q", "-m", f"clear {path}"], check=False)
-        subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], check=False)
-    except Exception as e:
-        print("delete repo file error:", e)
+    """Delete a job or flag file on main through the GitHub API. Unlike `git push`,
+    this cannot silently fail because the webhook committed something meanwhile."""
+    url = f"https://api.github.com/repos/{BOT_REPO}/contents/{path}"
+    for attempt in range(4):
+        try:
+            got = requests.get(url + "?ref=main", headers=_gh_headers(), timeout=15)
+            if got.status_code == 404:
+                return True
+            res = requests.delete(url, headers=_gh_headers(), timeout=15, json={
+                "message": f"news-bot: clear {path}", "sha": got.json()["sha"], "branch": "main"})
+            if res.status_code == 200:
+                return True
+            print("delete repo file:", path, res.status_code)
+        except Exception as e:
+            print("delete repo file error:", path, e)
+        time.sleep(1 + attempt)
+    return False
 
 
-def run_pending_job():
-    """If the webhook queued a job (job.json in the checkout), run it and clear it.
-    Returns True if a job was handled (so the caller skips the normal news run)."""
-    if not os.path.exists("job.json"):
-        return False
+def pending_job_files():
+    """Every queued job, oldest first. Each has its own file, so two requests made
+    close together no longer overwrite each other."""
+    files = sorted(glob.glob("jobs/*.json"))
+    if os.path.exists("job.json"):   # queued by the previous webhook version
+        files.insert(0, "job.json")
+    return [name.replace(os.sep, "/") for name in files]
+
+
+def run_pending_jobs():
+    """Run everything the webhook queued. Returns True if one of the jobs already
+    checked for news, so the caller need not do it again."""
+    checked_news = False
+    for path in pending_job_files():
+        checked_news = run_job(path) or checked_news
+    return checked_news
+
+
+def run_job(path):
+    """Run one queued job and clear it. Returns True if it was a news check."""
     try:
-        job = json.load(open("job.json", encoding="utf-8"))
+        with open(path, encoding="utf-8") as fh:
+            job = json.load(fh)
     except Exception:
-        _delete_repo_file("job.json"); return True
-    # Drop only genuinely-abandoned jobs. The window MUST exceed the runner cadence
-    # (cron every 30 min + webhook dispatch) — otherwise a job queued between runs is
-    # deleted as "stale" before any runner gets to render it (this silently stuck
-    # /explain at 0%). job.json is already deleted at start below, so double-runs are
-    # prevented by deletion, not by this guard.
-    if job.get("ts") and (time.time() - job["ts"]) > 2400:
-        _delete_repo_file("job.json"); return True   # stale (>40 min) — abandoned
-    _delete_repo_file("job.json")   # clear first so it can never double-run
+        job = {}
+    _delete_repo_file(path)   # clear first so it can never double-run
+    if not isinstance(job, dict):
+        return False
     t = job.get("type"); chat = job.get("chat_id")
     pmid = job.get("progress_msg_id"); reply = job.get("reply_to")
     thread = job.get("message_thread_id")
     video_sequence = job.get("background_sequence")
     avoid_backgrounds = job.get("avoid_backgrounds") or []
+    # Only abandoned jobs are dropped (>40 min, longer than the runner's cadence).
+    if job.get("ts") and time.time() - job["ts"] > 2400:
+        _edit(chat, pmid, "⌛ This request expired before it could run. Please try again.")
+        return False
     try:
-        if t == "render":
+        if t in ("render", "vtest", "explain") and _is_cancelled(pmid):
+            _edit(chat, pmid, "❌ <b>Cancelled.</b> No video made.")
+            _delete_repo_file(f"cancel_{pmid}.flag")
+        elif t == "render":
             payload = _fetch_render_block(job.get("page_id"))
             if not payload:
-                _edit(chat, pmid, "⚠️ Couldn't find the render data on that page."); return True
+                _edit(chat, pmid, "⚠️ Couldn't find the render data on that page."); return False
             title, script, broll = _parse_render_block(payload)
             if not script:
-                _edit(chat, pmid, "⚠️ No script found to render."); return True
+                _edit(chat, pmid, "⚠️ No script found to render."); return False
             render_and_send(chat, title, script, broll, reply_to=reply, mid=pmid,
                             cancel_id=pmid, thread=thread, video_sequence=video_sequence,
                             avoid_backgrounds=avoid_backgrounds)
@@ -1404,23 +1654,28 @@ def run_pending_job():
                             video_sequence=video_sequence, avoid_backgrounds=avoid_backgrounds)
         elif t == "explain":
             topic = job.get("topic") or "Malaysian law"
-            _edit(chat, pmid, f"📚 <b>Making explainer:</b> {topic[:60]}\n\n░░░░░░░░░░  0%\n<i>Writing an accurate, grounded script…</i>")
+            _edit(chat, pmid, f"📚 <b>Making explainer:</b> {_esc(topic[:60])}\n\n░░░░░░░░░░  0%\n<i>Writing an accurate, grounded script…</i>",
+                  _controls(pmid))
             data = ai_explainer(topic)
             if not data or not data.get("script"):
-                _edit(chat, pmid, f"⚠️ Couldn't write an accurate script for “{topic[:60]}”. Try rephrasing the topic.")
-                return True
+                _edit(chat, pmid, f"⚠️ Couldn't write an accurate script for “{_esc(topic[:60])}”. Try rephrasing the topic.")
+                return False
             render_and_send(chat, data.get("title") or topic, data["script"], data.get("broll") or [],
                             reply_to=reply, mid=pmid, cancel_id=pmid, thread=thread,
                             video_sequence=video_sequence, avoid_backgrounds=avoid_backgrounds)
+        elif t == "search":
+            run_search(chat, job.get("query"), thread=thread)
         elif t == "news":
             posted = fetch_and_post_news(minutes_window=1440)
             if chat and not posted:
-                _send(chat, "📭 <b>No news yet!</b> Nothing new since the last update — I'll keep watching. ⚖️")
+                _send(chat, "📭 <b>No news yet!</b> Nothing new since the last update — I'll keep watching. ⚖️",
+                      thread=thread)
+            return True
     except Exception as e:
-        print("run_pending_job error:", e)
+        print("run_job error:", e)
         if chat and pmid:
-            _edit(chat, pmid, f"⚠️ Job failed: {str(e)[:150]}")
-    return True
+            _edit(chat, pmid, f"⚠️ Job failed: {_esc(str(e)[:150])}")
+    return False
 
 
 def handle_update(u):
@@ -1498,25 +1753,7 @@ def handle_update(u):
         return
 
     if low.startswith("/search") or parse_date_query(text):
-        date_iso = parse_date_query(text)
-        if not date_iso:
-            _send(chat_id, "Send a date like <code>/search 2026-07-15</code> or <code>/search 15 July 2026</code>.")
-            return
-        pretty = datetime.strptime(date_iso, "%Y-%m-%d").strftime("%d %B %Y")
-        results = query_notion_by_date(date_iso)
-        if not results:
-            _send(chat_id, f"📭 No saved articles found for <b>{pretty}</b>.")
-            return
-        _send(chat_id, f"🗂 <b>{len(results)} article(s) on {pretty}:</b>")
-        for r in results:
-            buttons = []
-            if r["page"]:
-                buttons.append([{"text": "🎬 Video Script", "url": r["page"]},
-                                {"text": "⚖️ LENS Analysis", "url": r["page"]}])
-            if r["link"]:
-                buttons.append([{"text": "🔗 Baca Artikel / Read Article", "url": r["link"]}])
-            _send(chat_id, f"🇬🇧 <b>{r['title']}</b>", buttons or None)
-            time.sleep(0.4)
+        run_search(chat_id, text, thread=msg.get("message_thread_id"))
 
 
 def handle_commands():
@@ -1551,8 +1788,6 @@ def set_commands():
 
 if __name__ == "__main__":
     set_commands()        # register the /search command menu (idempotent)
-    if run_pending_job():
-        pass              # a webhook-queued job (video/news) ran this invocation
-    else:
+    if not run_pending_jobs():   # videos/searches queued by the webhook never skip the news
         handle_commands()     # pre-webhook fallback (harmless 409 once the webhook is live)
         fetch_and_post_news(minutes_window=1440)   # post fresh news (no repeats)

@@ -70,9 +70,9 @@ class NewsIntegrityTests(unittest.TestCase):
         self.assertEqual(destinations, {malaysia.title: "local", british.title: "international"})
         self.assertEqual(result["archive"].call_count, 2)
 
-    def test_unknown_geography_cannot_fall_back_to_feed_or_publisher(self):
-        unknown = article("Court orders police to reopen investigation - Bernama",
-                          "https://bernama.com/news.php?id=12345")
+    def test_unknown_geography_cannot_fall_back_to_the_feed(self):
+        unknown = article("Court orders police to reopen investigation - Reuters",
+                          "https://reuters.com/news.php?id=12345")
         result = self.run_pipeline({bot.LOCAL_FEED_URLS[0]: [unknown], bot.INTERNATIONAL_FEED_URL: [unknown]})
         self.assertEqual(result["count"], 0)
         result["send"].assert_not_called()
