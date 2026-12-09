@@ -35,17 +35,21 @@ class GeographyTests(unittest.TestCase):
             with self.subTest(title=args[0]):
                 self.assertEqual(classify_geography(*args), "international")
 
-    def test_ambiguous_stories_and_publisher_names_do_not_imply_malaysia(self):
-        for title in ("Court hears appeal - Malay Mail", "Court hears appeal - Free Malaysia Today",
-                      "Court hears appeal - TheStar", "Court hears appeal - Bernama",
-                      "Court hears appeal - Berita RTM", "Minister asks us to be patient",
+    def test_ambiguous_stories_and_publisher_mentions_do_not_imply_malaysia(self):
+        for title in ("Court hears appeal - Reuters", "Minister asks us to be patient",
                       "Federal Court orders new hearing", "Police arrest a man"):
             with self.subTest(title=title):
                 self.assertIsNone(classify_geography(title, "", "https://example.com.my/news/article"))
         self.assertIsNone(classify_geography("Court hears appeal", "Reported by Free Malaysia Today"))
-        self.assertIsNone(classify_geography("Court hears appeal - malaysia.bernama.com"))
         self.assertIsNone(classify_geography("Court hears appeal", "Full article: https://malaysia.bernama.com/article"))
         self.assertEqual(classify_geography("British court hears appeal - majujohor.bernama.com"), "international")
+
+    def test_a_malaysian_outlet_naming_no_country_means_malaysia(self):
+        for title in ("Court hears appeal - Malay Mail", "Court hears appeal - Free Malaysia Today",
+                      "Court hears appeal - TheStar", "Court hears appeal - Bernama",
+                      "Court hears appeal - Berita RTM", "Court hears appeal - malaysia.bernama.com"):
+            with self.subTest(title=title):
+                self.assertEqual(classify_geography(title, "", "https://example.com.my/news/article"), "local")
 
     def test_url_section_is_only_a_weak_fallback(self):
         self.assertEqual(classify_geography("Court hears appeal", "", "https://example.com/global/story"), "international")
