@@ -138,6 +138,9 @@ class StoryTests(unittest.TestCase):
             ("Perkeso extends coverage to gig workers - Bernama", "Socso extends coverage to gig workers - The Star"),
             ("AG-PP separation bill pushed to 2027, says Azalina - Free Malaysia Today",
              "Azalina: A-G-PP separation Bill to be tabled in 2027 - NST Online"),
+            # Two newsrooms, two angles, the same arrest: only the place and the nationality are shared.
+            ("Army intercepts speedboat off Lahad Datu, arrests seven Filipinos with firearms - Malay Mail",
+             "Seven Filipinos arrested with M16, M4 rifles and grenade launcher off Lahad Datu [WATCH] - The Star"),
         ):
             with self.subTest(title=title):
                 self.assertTrue(self.covered(title, posted))
