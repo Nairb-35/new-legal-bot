@@ -688,8 +688,8 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
     oy = 1920 - HEAD_H - 30
     hud, bar_img = _build_hud_overlay(os.path.join(WORK, "hud.png"), os.path.join(WORK, "bar.png"))
     rep(96, "Adding captions & audio")
-    # Telegram rejects bot uploads over 50 MB: cap the bitrate so any length fits in ~45 MB.
-    video_kbps = int(min(6000, 45 * 8000 / max(AUD, 1) - 192))
+    # Telegram rejects bot uploads over 50 MB: cap cleanly at ~36 MB and use medium preset for 2x faster renders.
+    video_kbps = int(min(4200, 36 * 8000 / max(AUD, 1) - 160))
     bgm_path = os.path.join(LIB, "bgm.mp3")
     if os.path.exists(bgm_path):
         bgm_in = ["-stream_loop", "-1", "-i", bgm_path]
@@ -712,9 +712,9 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
             "[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]"
         ),
         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        "-preset", "slow", "-tune", "animation", "-crf", "18",
+        "-preset", "medium", "-crf", "21",
         "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps * 2}k",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
         "-movflags", "+faststart", "-shortest", out_path, "-loglevel", "error"], cwd=WORK, check=True)
     rep(100, "Done")
     return out_path
