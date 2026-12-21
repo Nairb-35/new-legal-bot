@@ -192,3 +192,16 @@ test('/resetnews requires admin and confirm before queueing', async () => {
   assert.equal(jobs(calls).length, 1);
   assert.equal(jobs(calls)[0].value.type, 'resetnews');
 });
+
+test('/voice is admin-only, validates options, and saves voicecfg.json', async () => {
+  let calls = fakeServices({ admins: [1] });
+  await send(message('/voice sg', { from: 7 }));
+  assert.ok(!calls.puts.some((p) => p.path === 'voicecfg.json'));
+  calls = fakeServices({ admins: [1] });
+  await send(message('/voice invalid', { from: 1 }));
+  assert.ok(!calls.puts.some((p) => p.path === 'voicecfg.json'));
+  assert.match(replies(calls)[0], /Usage: \/voice/);
+  calls = fakeServices({ admins: [1] });
+  await send(message('/voice sg_f', { from: 1 }));
+  assert.deepEqual(calls.puts.find((p) => p.path === 'voicecfg.json').value, { voice: 'sg_f' });
+});

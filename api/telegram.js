@@ -127,7 +127,7 @@ async function mayUse(chat, source) {
 }
 
 const ADMIN_COMMANDS = ['/setupvideos', '/setvideos', '/setupexplainers', '/setupprep', '/setprep',
-  '/setupnews', '/setupparliament', '/setparliament', '/hidegeneral', '/toon', '/resetnews'];
+  '/setupnews', '/setupparliament', '/setparliament', '/hidegeneral', '/toon', '/voice', '/resetnews'];
 const MEMBER_COMMANDS = ['/vtest', '/explain', '/prep', '/news', '/search'];
 
 async function ghPatchNewsConfig(chat, patch, expected = {}) {
@@ -494,6 +494,21 @@ async function handleCommand(msg) {
     } else {
       await say(chat, tid, 'Usage:\n/toon on — kampung cartoon backgrounds\n/toon off — real stock footage');
     }
+  } else if (command === '/voice') {
+    const allowed = {
+      sg: 'SG/MY English (male — Wayne)',
+      sg_f: 'SG/MY English (female — Luna)',
+      bm: 'Bahasa Malaysia (male — Osman)',
+      bm_f: 'Bahasa Malaysia (female — Yasmin)',
+      us: 'US English (male — Andrew)',
+    };
+    if (allowed[arg]) {
+      if (await saveSetting(chat, tid, 'voicecfg.json', { voice: arg }, `set video voice ${arg}`)) {
+        await say(chat, tid, `🎙 Video voice set to ${allowed[arg]}.`);
+      }
+    } else {
+      await say(chat, tid, 'Usage: /voice <option>\n' + Object.entries(allowed).map(([k, v]) => `/voice ${k} — ${v}`).join('\n'));
+    }
   } else if (command === '/news') {
     const cfg = await ghGetJson('newscfg.json');
     const statusThread = tid || (cfg && String(cfg.chat_id) === String(chat) ? cfg.local_thread_id : undefined);
@@ -512,7 +527,7 @@ async function handleCommand(msg) {
       message_thread_id: tid || null, ts: Math.floor(Date.now() / 1000) }, 'search job');
     if (!queued) await say(chat, tid, QUEUE_FAILED);
   } else if (command === '/help' || command === '/start') {
-    await say(chat, tid, '⚖️ Legal & Politics News Bot\n/news — latest high-impact news now\n/prep <topic> — on-demand law & interview prep brief (or reply /prep to any news post)\n/search 2026-07-15 — news saved on a date\n/explain <topic> — explainer video\n/vtest — test the AI video maker\n\nAdmins only:\n/setupnews — split local and international news into topics\n/setupprep, /setprep — dedicated topic for on-demand law & interview prep\n/setupparliament — separate Dewan Negara and Dewan Rakyat, with RTM links\n/setupvideos, /setupexplainers — topics for the videos\n/setvideos — post videos in this chat or topic\n/resetnews confirm — wipe old Local/International news & archive old Notion pages\n/toon on|off — cartoon vs real-footage style\n/hidegeneral — hide the built-in General topic');
+    await say(chat, tid, '⚖️ Legal & Politics News Bot\n/news — latest high-impact news now\n/prep <topic> — on-demand law & interview prep brief (or reply /prep to any news post)\n/search 2026-07-15 — news saved on a date\n/explain <topic> — explainer video\n/vtest — test the AI video maker\n\nAdmins only:\n/setupnews — split local and international news into topics\n/setupprep, /setprep — dedicated topic for on-demand law & interview prep\n/setupparliament — separate Dewan Negara and Dewan Rakyat, with RTM links\n/setupvideos, /setupexplainers — topics for the videos\n/setvideos — post videos in this chat or topic\n/resetnews confirm — wipe old Local/International news & archive old Notion pages\n/toon on|off — cartoon vs real-footage style\n/voice sg|sg_f|bm|bm_f|us — choose video voiceover\n/hidegeneral — hide the built-in General topic');
   } else if (command === '/id') {
     await say(chat, tid, '🆔 chat: ' + chat + (tid ? '\n📌 topic: ' + tid : '\n(no topic — send /id inside the Videos topic)'));
   }
