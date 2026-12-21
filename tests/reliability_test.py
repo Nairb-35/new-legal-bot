@@ -398,6 +398,79 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn("1 article(s) on 08 December 2026", sent[0]["text"])
         self.assertIn("A &lt;b&gt; &amp; B", sent[0]["text"])
+
+
+class RelatableNewsAndPrepTests(unittest.TestCase):
+    def test_international_feeds_ask_for_past_day_first(self):
+        for url in bot.INTERNATIONAL_FEED_URLS:
+            self.assertIn("q=when%3A1d+", url)
+
+    def test_everyday_impact_policy_and_economy_headlines_pass_filter(self):
+        for title in (
+            "Putrajaya confirms RON95 subsidy changes for T15 earners - Malay Mail",
+            "EPF announces new flexible account withdrawal rules - The Star",
+            "US tariffs on Asian tech exports rattle Malaysian chipmakers - Reuters",
+            "Bank Negara holds interest rate steady amid inflation concerns - Bernama",
+        ):
+            with self.subTest(title=title):
+                self.assertTrue(bot.is_genuinely_legal_or_political(title, ""))
+
+    @quiet
+    def test_low_impact_story_rejected_by_ai_is_not_posted_or_saved(self):
+        feeds = {bot.LOCAL_FEED_URLS[0]: [article("Malaysia police arrest man for stealing phone")]}
+        skipped = bot._normalise_analysis({"worth_posting": False, "skip_reason": "petty local crime blotter"})
+        with mock.patch.object(bot, "NOTION_TOKEN", "unit-test"), \
+                mock.patch.object(bot, "load_news_topics", return_value=TOPICS), \
+                mock.patch.object(bot, "load_recent_news_history", return_value=[]), \
+                mock.patch.object(bot, "fetch_news_feed",
+                                  side_effect=lambda url: types.SimpleNamespace(entries=feeds.get(url, []))), \
+                mock.patch.object(bot, "already_in_notion", return_value=False), \
+                mock.patch.object(bot, "bilingual_titles", side_effect=lambda t: (t, t)), \
+                mock.patch.object(bot, "ai_lens", return_value=skipped), \
+                mock.patch.object(bot, "push_to_notion") as archive, \
+                mock.patch.object(bot, "send_news_message") as send:
+            count = bot.fetch_and_post_news()
+        self.assertEqual(count, 0)
+        archive.assert_not_called()
+        send.assert_not_called()
+
+    def test_bbk_style_post_shows_relatable_sections_and_hides_missing_statute(self):
+        analysis = bot._normalise_analysis({
+            "worth_posting": True,
+            "category": "💰 Wallet & Economy",
+            "brief": {
+                "facts": "Putrajaya announced targeted RON95 rules.",
+                "affects_you": "Your petrol bill stays subsidised if you are in the bottom 85%.",
+                "real_angle": "The government is testing how to cut subsidies without triggering voter backlash.",
+                "statute": "Not identified in the supplied source",
+            },
+        })
+        with mock.patch.object(bot, "news_thread_id", return_value=101), \
+                mock.patch.object(bot, "tg", return_value=reply(200)) as send:
+            bot.send_news_message("RON95 update", "Kemas kini RON95", "22 Dec 2026", "***", PAGE, "https://example.com", analysis)
+        text = send.call_args.args[1]["text"]
+        self.assertIn("💰 Wallet &amp; Economy", text)
+        self.assertIn("What happened:", text)
+        self.assertIn("Why it affects you:", text)
+        self.assertIn("The real angle:", text)
+        self.assertNotIn("Not identified in the supplied source", text)
+
+    def test_run_prep_edits_progress_message_with_structured_law_brief(self):
+        prep_data = {
+            "title": "Sedition Act 1948",
+            "jurisdiction": "Malaysia",
+            "lens": {"label": "Constitutional Rights", "why": "Free speech vs public order."},
+            "statute": "Sedition Act 1948; Federal Constitution Art 10",
+            "principle": "Criminalises seditious tendency subject to constitutional limits.",
+            "interview": {"insight": "Reform debate balances harmony and dissent.", "followups": ["Q1"], "model_answer": "Ans."},
+            "ratings": {"legal_impact": 5, "interview_value": 5, "exam_relevance": 4},
+        }
+        with mock.patch.object(bot, "ai_law_prep", return_value=prep_data), \
+                mock.patch.object(bot, "_edit") as edit:
+            ok = bot.run_prep(5, "Sedition Act 1948", thread=303, mid=88)
+        self.assertTrue(ok)
+        self.assertIn("Sedition Act 1948", edit.call_args.args[2])
+        self.assertIn("Interview Corner", edit.call_args.args[2])
         self.assertIn(VIDEO, sent[0]["text"])
         self.assertEqual(sent[0]["message_thread_id"], 9)
 
