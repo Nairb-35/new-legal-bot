@@ -67,25 +67,32 @@ _LOCAL_SOURCES = (
     "site:channelnewsasia.com OR site:themalaysianreserve.com)"
 )
 LOCAL_FEED_URLS = [
-    _google_news_my(_LOCAL_CONTEXT + " (court OR judge OR lawsuit OR appeal OR judgment OR sentence OR charged OR arrested OR police OR investigation OR inquest OR corruption) " + _LOCAL_SOURCES),
-    _google_news_my(_LOCAL_CONTEXT + " (law OR bill OR parliament OR constitution OR regulation OR policy OR rights OR election OR cabinet OR minister) " + _LOCAL_SOURCES),
-    _google_news_my("(Malaysia OR Putrajaya OR SPRM OR Parlimen) (mahkamah OR undang-undang OR RUU OR pertuduhan OR rayuan OR siasatan OR rasuah OR polis OR hak) (site:bernama.com OR site:bharian.com.my OR site:sinarharian.com.my OR site:astroawani.com OR site:malaysiakini.com)"),
-    # Big stories with a legal angle that often never say "court" or "law": killings,
-    # exam leaks and resits, bullying, scandals.
-    _google_news_my("(Malaysia OR Malaysian OR SPM) (murder OR killing OR bunuh OR bully OR rape OR abuse OR leak OR resit OR scandal) " + _LOCAL_SOURCES),
+    _google_news_my(_LOCAL_CONTEXT + " (court OR judge OR lawsuit OR appeal OR judgment OR MACC OR SPRM OR corruption OR inquest OR tribunal OR constitutional) " + _LOCAL_SOURCES),
+    _google_news_my(_LOCAL_CONTEXT + " (law OR bill OR parliament OR constitution OR regulation OR policy OR rights OR election OR cabinet OR minister OR Anwar OR opposition OR reform) " + _LOCAL_SOURCES),
+    _google_news_my("(Malaysia OR Putrajaya OR SPRM OR Parlimen OR Anwar) (mahkamah OR undang-undang OR RUU OR pertuduhan OR rayuan OR siasatan OR rasuah OR dasar OR subsidi OR cukai OR gaji OR pilihan raya OR hak) (site:bernama.com OR site:bharian.com.my OR site:sinarharian.com.my OR site:astroawani.com OR site:malaysiakini.com)"),
+    # Big stories with a legal or public-interest angle: killings, exam leaks, scams, scandals.
+    _google_news_my("(Malaysia OR Malaysian OR SPM) (murder OR killing OR bunuh OR bully OR rape OR abuse OR leak OR resit OR scandal OR scam OR cartel) " + _LOCAL_SOURCES),
+    # Everyday-life impact (BBK style): subsidies, cost of living, taxes, EPF, wages, housing, economy.
+    _google_news_my("(Malaysia OR Malaysian OR Putrajaya OR ringgit) (subsidy OR RON95 OR petrol OR SST OR tax OR EPF OR KWSP OR \"minimum wage\" OR \"cost of living\" OR inflation OR tariff OR housing OR toll OR budget OR \"Bank Negara\") " + _LOCAL_SOURCES),
 ]
 
 # Backwards-compatible singular name for integrations and older tests.
 LOCAL_FEED_URL = LOCAL_FEED_URLS[0]
 
-# Free international legal-news feed. Keeping it separate from the Malaysian
-# feed makes routing deterministic instead of guessing from a mixed headline.
-INTERNATIONAL_FEED_URL = (
-    "https://news.google.com/rss/search?q=(international+OR+global+OR+world)+"
-    "(law+OR+court+OR+supreme+court+OR+parliament+OR+judgment+OR+bill+OR+policy+"
-    "OR+human+rights+OR+regulation)+(site:reuters.com+OR+site:apnews.com+OR+site:bbc.com)"
-    "&hl=en-US&gl=US&ceid=US:en"
-)
+# Free international feeds focused on major geopolitics, trade, economy, tech and
+# ASEAN developments that actually affect Malaysians' lives (not random local court blotter).
+_GOOGLE_NEWS_WORLD = "https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
+
+
+def _google_news_world(query):
+    return _GOOGLE_NEWS_WORLD + quote_plus("when:1d " + query)
+
+
+INTERNATIONAL_FEED_URLS = [
+    _google_news_world("(Trump OR China OR ASEAN OR Singapore OR Indonesia OR \"United States\" OR \"European Union\" OR global) (tariff OR trade OR economy OR election OR war OR sanctions OR policy OR parliament OR \"supreme court\" OR AI OR tech OR regulation) (site:reuters.com OR site:apnews.com OR site:bbc.com OR site:channelnewsasia.com)"),
+    _google_news_world("(ASEAN OR Singapore OR Indonesia OR Thailand OR China OR \"South China Sea\" OR Asia) (politics OR economy OR trade OR law OR policy OR security OR visa OR border) (site:channelnewsasia.com OR site:reuters.com OR site:bbc.com)"),
+]
+INTERNATIONAL_FEED_URL = INTERNATIONAL_FEED_URLS[0]
 
 # Backwards-compatible name for anything importing the old constant.
 FEED_URL = LOCAL_FEED_URL
@@ -156,11 +163,16 @@ _LEGAL_TERMS = re.compile(r"\b(?:" + "|".join((
     r"(?:spm|stpm|exam\w*) retakes?", r"retak(?:e|ing) (?:the )?(?:spm|stpm|exam\w*|papers?)",
     r"(?:spm|stpm|exam|examination|paper|question|data)s?(?: \w+)? leak(?:s|ed|ing)?",
     r"leaked(?: \w+){0,2} papers?",
+    # Everyday-life policy, politics & economic impact (BBK style)
+    r"subsid(?:y|ies)", r"ron95", r"tariff(?:s)?", r"tax(?:es|ation)?", r"sst",
+    r"epf", r"kwsp", r"minimum wage", r"cost of living", r"inflation",
+    r"geopolitic\w*", r"ceasefire", r"trade war", r"central bank", r"interest rates?",
+    r"bank negara", r"opposi\w*", r"reforms?", r"cartels?",
     # Bahasa Malaysia
     r"mahkamah", r"undang-undang", r"parlimen", r"pertuduhan", r"didakwa", r"dituduh",
     r"dakwaan", r"rayuan", r"siasatan", r"disiasat", r"rasuah", r"polis", r"ditahan",
     r"tahanan", r"hukuman", r"penjara", r"jenayah", r"peguam", r"saman",
-    r"perlembagaan", r"pilihan raya", r"ruu",
+    r"perlembagaan", r"pilihan raya", r"ruu", r"subsidi", r"cukai", r"dasar", r"gaji minimum",
     r"(?:di|mem|pem|ter)?bunuh(?:an)?(?!\s+diri)", r"(?:di)?tembak", r"(?:di)?tikam(?:an)?",
     r"(?:di)?reman", r"dipenjara\w*", r"sebatan", r"(?:di)?buli", r"(?:di)?rogol",
     r"(?:di)?culik", r"(?:soalan|kertas)(?: \w+){0,2} bocor", r"skandal",
@@ -373,56 +385,65 @@ def already_in_notion(title, link):
 #    retries without the date) but date-search will return nothing.
 # ---------------------------------------------------------------------------
 def ai_lens(title, summary, section="local"):
-    """Ask the LawGPT AI for a SPECIFIC LIF (Legal Insight Framework) analysis +
-    video script for this article. Returns a dict, or None on failure (then we
-    fall back to a template)."""
+    """Ask the LawGPT AI for a sharp, relatable BBK-style current-affairs brief +
+    relevance gate + video script for this article. Returns a dict, or None on failure."""
     try:
         body = {
             "model": "claude-sonnet-4-6",
             "max_tokens": 4000,
             "system": (
-                "You are a Malaysian law lecturer and interview coach. Turn ONE news item into a TIGHT, high-signal brief a "
-                "law student can learn in 2–3 minutes. Work only from the headline and short snippet. Be SPECIFIC — never "
-                "generic filler, never restate the headline, no padding. Use ONLY the jurisdiction and facts supported by "
-                "the supplied source. International stories must NOT be recast as Malaysian events or given Malaysian "
-                "statutes. Only name a statute or constitutional Article when the supplied source identifies it; otherwise "
-                "write 'Not identified in the supplied source'. Do NOT invent case citations, fake section numbers, or grand-sounding 'doctrines' that "
-                "may not exist — if there is no established named doctrine, describe the principle in plain terms tied to the "
-                "actual statute (e.g. 'government regulation of essential goods via statutory powers under the Control of "
-                "Supplies Act 1961'), NOT an invented label. Be honest about certainty: separate what the article reports "
-                "from your legal inference from a possible future development. Ratings are integers 1–5 and MUST use the full "
-                "range — do not rate everything 4–5; reserve 5 for genuinely landmark items and use 1–2 for narrow/technical ones.\n"
+                "You are a sharp, insightful Malaysian political, economic and legal commentator (think BBK Network in crisp, "
+                "conversational English: smart, relatable, slightly punchy, zero textbook stiffness, zero PR fluff). "
+                "Your reader is a young Malaysian who cares about politics, policy, and news that ACTUALLY affects their real "
+                "life — their wallet, rights, career, prices, or how Malaysia and the world really work.\n"
+                "FIRST, act as a strict editor with 'worth_posting' (boolean) and 'skip_reason' (short string):\n"
+                "- Set worth_posting=true ONLY for: Malaysian politics, power plays, Parliament/cabinet/policy decisions, "
+                "cost of living / subsidies (RON95, petrol, SST, tax, EPF, wages, housing, inflation), major corruption/MACC/institutional "
+                "scandals, landmark court rulings or rights issues, big national public-interest stories (e.g. SPM leaks, major scams/cartels), "
+                "OR international politics/geopolitics/US-China/ASEAN/trade/tariffs/economy/big tech shifts that genuinely affect Malaysians "
+                "or reshape the region/world.\n"
+                "- Set worth_posting=false for: petty one-off local crime blotter (minor theft, routine traffic/remand/drug-possession arrests "
+                "with no wider policy or national angle), routine ceremonial PR quotes, or obscure foreign local court/crime stories with no "
+                "connection to Malaysia or global politics.\n"
+                "ACCURACY RULES: Work only from the headline and short snippet. Use ONLY the jurisdiction and facts supported by the source. "
+                "International stories must NOT be recast as Malaysian events or given Malaysian statutes. Only name a statute or constitutional "
+                "Article when the supplied source identifies it; otherwise set brief.statute to '' (empty string). Never invent case citations, "
+                "fake section numbers, or fake doctrines. Separate reported facts from analysis.\n"
                 "Output ONLY valid JSON (no markdown fences) with EXACTLY these keys: "
+                "worth_posting (boolean), "
+                "skip_reason (string, '' when worth_posting is true, otherwise a short reason e.g. 'petty local crime blotter'), "
+                "category (string, ONE of: '🏛 Politics & Policy', '💰 Wallet & Economy', '⚖️ Law & Rights', '🔥 National Spotlight', '🌏 Global Impact'), "
                 "jurisdiction (string, e.g. 'Malaysia'), "
-                "areas (array of 2–4 short strings, e.g. 'Constitutional', 'Criminal'), "
-                "lens (object with 'label' — ONE primary legal lens chosen from exactly: 'Constitutional Rights', "
-                "'Criminal Liability', 'Administrative Power', 'Judicial Review', 'Contractual Obligations', "
-                "'Corporate Governance', 'Statutory Regulation', 'Islamic/Syariah Law', 'Human Rights', 'Family Law' — "
-                "and 'why' (1–2 sentences: the deeper recurring legal theme this article really teaches, beyond the surface story)), "
-                "ratings (object with integer keys legal_impact, interview_value, exam_relevance, public_importance, longterm — each 1–5), "
-                "brief (object with 'facts' (1–2 sentences: what actually happened, as reported), "
-                "'statute' (the specific statute / constitutional Article / legal instrument that governs this — name it precisely, "
-                "only if the supplied source names it; otherwise say 'Not identified in the supplied source'), "
-                "and 'importance' (1–2 sentences: why it matters legally)), "
-                "breakdown (object with 'principle' (the law behind this, grounded in a real statute/Article, NO invented doctrine names), "
-                "'interests' (the competing values/interests in tension, one line), 'impact' (who is actually affected in practice, one line)), "
-                "certainty (object with 'reported' (a fact the article states), 'implication' (your legal inference from it), "
-                "'forecast' (a plausible future legal development) — each one sentence), "
-                "interview (object with 'why_topic' (why an interviewer would pick this), 'insight' (one non-obvious observation), "
+                "areas (array of 2–4 short strings, e.g. 'Politics', 'Cost of Living'), "
+                "lens (object with 'label' — ONE theme from: 'Politics & Power', 'Cost of Living & Economy', 'Constitutional Rights', "
+                "'Criminal Liability', 'Administrative Power', 'Judicial Review', 'Statutory Regulation', 'Corporate Governance', 'Human Rights', 'Geopolitics & Trade' — "
+                "and 'why' (1–2 sentences: the bigger pattern or recurring issue behind this story)), "
+                "ratings (object with integer keys legal_impact, interview_value, exam_relevance, public_importance, longterm — each 1–5, using the full range), "
+                "brief (object with "
+                "'facts' (1–2 crisp sentences in plain English: what actually happened, no newsroom jargon), "
+                "'affects_you' (1–2 punchy, relatable sentences: how this actually affects an ordinary Malaysian's life, wallet, rights, or future — for international news, connect the dots to Malaysia/ASEAN/ringgit/prices/jobs/tech), "
+                "'real_angle' (1–2 sharp, insightful sentences: what's really going on behind the headline — the political chess move, policy trade-off, who wins/loses, or the catch people miss), "
+                "'statute' (exact statute/Article ONLY if named in the source; otherwise ''), "
+                "'importance' (1 concise sentence takeaway)), "
+                "breakdown (object with 'principle' (the legal or policy rule behind this, no invented doctrine names), "
+                "'interests' (who wants what / competing interests in tension, one line), 'impact' (who is actually affected in practice, one line)), "
+                "certainty (object with 'reported' (a fact the article states), 'implication' (your sharp inference), "
+                "'forecast' (what to watch next) — each one sentence), "
+                "interview (object with 'why_topic' (why this is a great discussion/interview topic), 'insight' (one non-obvious observation), "
                 "'followups' (array of exactly 3 likely follow-up questions), 'model_answer' (a strong ~30-second / ~70-word spoken answer)), "
-                "think_deeper (string, ONE analytical open question), "
-                "learn_more (object with 'act' (one relevant statute), 'case' (one relevant case, only if real — else a landmark principle), "
-                "'issue' (one related legal issue to explore)), "
+                "think_deeper (string, ONE sharp open question to spark debate), "
+                "learn_more (object with 'act' (one relevant statute or policy), 'case' (one relevant real case or precedent, else a real principle), "
+                "'issue' (one related issue to watch)), "
                 "video (object for a 55–60s vertical short — keys: "
-                "hooks (array of 2 scroll-stopping opening lines, each <= 10 words, one bold/provocative and one curiosity-gap), "
-                "script (string, WORD-FOR-WORD spoken narration of ~130–150 words that reads naturally out loud in a punchy creator voice, "
-                "opens with the strongest hook, explains the story and why it legally matters, and ends with a call to follow — no stage directions inside it), "
-                "beats (array of 4–5 objects each with 'say' (the spoken line for this beat), 'caption' (short on-screen text overlay, <= 6 words) and 'visual' (a simple b-roll / shot suggestion)), "
-                "broll (array of 10–16 SHORT, LITERAL stock-video search phrases — 2 to 4 plain English words each — ONE per sentence of the script, in the SAME order as the script; each must name a concrete, filmable thing that visually suits THAT sentence and that a free stock site would actually have, e.g. 'courtroom gavel', 'parliament building', 'police car lights', 'handcuffs close up', 'stock market screen', 'flooded street', 'hospital hallway', 'counting cash money', 'person signing contract', 'city skyline night'; use universal nouns only — NO proper names, NO Malaysian-specific terms, NO abstract ideas or statute numbers, translate the idea into a generic visual), "
-                "takeaway (string, one memorable line usable as the pinned comment), "
-                "post_caption (string, ready-to-paste caption for the post), "
+                "hooks (array of 2 scroll-stopping BBK-style opening lines, each <= 10 words, one bold/provocative and one curiosity-gap), "
+                "script (string, WORD-FOR-WORD spoken narration of ~130–150 words in a punchy, relatable Malaysian creator voice that hooks fast, "
+                "explains what happened, why it affects your life, and the real political/legal catch — no stage directions inside it), "
+                "beats (array of 4–5 objects each with 'say', 'caption' (<= 6 words) and 'visual'), "
+                "broll (array of 10–16 SHORT, LITERAL stock-video search phrases, 2–4 plain English words each, universal nouns only), "
+                "takeaway (string, one memorable pinned-comment line), "
+                "post_caption (string, ready-to-paste caption), "
                 "hashtags (array of 5–7 short hashtag strings without spaces), "
-                "title (string, a catchy <= 60 char video title))."
+                "title (string, catchy <= 60 char video title))."
             ),
             "messages": [{"role": "user", "content": f"News section: {section}\nHeadline: {title}\nSnippet: {summary or '(no snippet available)'}"}],
         }
@@ -472,9 +493,134 @@ def _normalise_analysis(data):
     video["beats"] = [beat for beat in _as_list(video.get("beats")) if isinstance(beat, dict)]
     if not isinstance(video.get("script"), str):
         video["script"] = ""
+    if "worth_posting" in a:
+        a["worth_posting"] = bool(a.get("worth_posting"))
+    a["skip_reason"] = str(a.get("skip_reason") or "").strip()
+    a["category"] = str(a.get("category") or "").strip()
+    if a.get("worth_posting") is False:
+        return a
     if not (a["brief"] or a["lens"]["label"] or video["script"]):
         return None
     return a
+
+
+def ai_law_prep(topic):
+    """On-demand law-student & interview prep brief for the dedicated /prep topic."""
+    try:
+        body = {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 2400,
+            "system": (
+                "You are a Malaysian law lecturer and pupillage/interview coach. Turn the user's topic or news headline "
+                "into a TIGHT, exam- and interview-ready legal brief a law student can master in 2–3 minutes. "
+                "ACCURACY IS PARAMOUNT: ground everything in real, well-established law (Malaysian law where applicable, "
+                "otherwise clearly name the jurisdiction). Name the actual statute or constitutional Article only if you are "
+                "sure it applies; NEVER invent case citations, fake section numbers, or fake doctrines. If unsure of a case "
+                "name, state the legal principle plainly instead. Use the full 1–5 rating range.\n"
+                "Output ONLY valid JSON (no markdown fences) with EXACTLY these keys: "
+                "title (string, concise topic title <= 100 chars), "
+                "jurisdiction (string, e.g. 'Malaysia'), "
+                "lens (object with 'label' and 'why' (1–2 sentences)), "
+                "statute (string, governing statute/Article or 'Common law / general principle'), "
+                "principle (string, 2–3 sentences explaining the core law clearly), "
+                "interests (string, competing interests or policy tension in 1 sentence), "
+                "impact (string, practical impact in 1 sentence), "
+                "certainty (object with 'known' (established law/fact), 'grey_area' (debatable point), 'watch' (future development)), "
+                "interview (object with 'why_topic' (1 sentence), 'insight' (1 sharp non-obvious point), "
+                "'followups' (array of 3 likely follow-up questions), 'model_answer' (~70-word strong spoken answer)), "
+                "think_deeper (string, 1 analytical essay/interview question), "
+                "learn_more (object with 'act', 'case', 'issue'), "
+                "ratings (object with integer keys legal_impact, interview_value, exam_relevance — each 1–5)."
+            ),
+            "messages": [{"role": "user", "content": f"Prepare a law-student & interview brief on: {topic}"}],
+        }
+        res = requests.post(AI_ENDPOINT, json=body,
+                            headers={"Content-Type": "application/json", "Origin": AI_ORIGIN}, timeout=60)
+        if res.status_code != 200:
+            print("ai_law_prep error:", res.status_code, res.text[:200])
+            return None
+        text = "".join(b.get("text", "") for b in res.json().get("content", []) if b.get("type") == "text").strip()
+        a, b = text.find("{"), text.rfind("}")
+        if a < 0 or b <= a:
+            return None
+        data = json.loads(text[a:b + 1])
+        if not isinstance(data, dict):
+            return None
+        for key in ("lens", "certainty", "interview", "learn_more", "ratings"):
+            data[key] = _as_dict(data.get(key))
+        data["interview"]["followups"] = [str(x) for x in _as_list(data["interview"].get("followups"))]
+        return data
+    except Exception as ex:
+        print("ai_law_prep exception:", ex)
+        return None
+
+
+def format_prep_message(topic, data):
+    """Format an on-demand law-student & interview prep brief safely within Telegram's 4096-char limit."""
+    lens = data.get("lens") or {}
+    cert = data.get("certainty") or {}
+    iv = data.get("interview") or {}
+    lm = data.get("learn_more") or {}
+    r = data.get("ratings") or {}
+    lens_emoji, lens_label = _lens_badge(lens)
+    title = data.get("title") or topic
+    lines = [
+        f"🎓 <b>{_esc(_clip(title, 180))}</b>",
+        f"{lens_emoji} <b>Legal Lens:</b> {_esc(_clip(lens_label, 80))} · 🌍 {_esc(_clip(data.get('jurisdiction') or 'Malaysia', 40))}",
+    ]
+    if data.get("statute"):
+        lines.append(f"📜 <b>Law / Statute:</b> {_esc(_clip(data.get('statute'), 260))}")
+    if data.get("principle"):
+        lines.extend(["", f"⚖️ <b>Core Principle:</b> {_esc(_clip(data.get('principle'), 450))}"])
+    if data.get("interests") or data.get("impact"):
+        if data.get("interests"):
+            lines.append(f"⚔️ <b>Tension:</b> {_esc(_clip(data.get('interests'), 220))}")
+        if data.get("impact"):
+            lines.append(f"🌍 <b>Impact:</b> {_esc(_clip(data.get('impact'), 220))}")
+    if cert.get("known") or cert.get("grey_area"):
+        lines.append("")
+        if cert.get("known"):
+            lines.append(f"✅ <b>Established:</b> {_esc(_clip(cert.get('known'), 220))}")
+        if cert.get("grey_area"):
+            lines.append(f"🧩 <b>Debatable / Grey Area:</b> {_esc(_clip(cert.get('grey_area'), 220))}")
+    if iv.get("insight") or iv.get("model_answer"):
+        lines.extend(["", "🎤 <b>Interview Corner</b>"])
+        if iv.get("insight"):
+            lines.append(f"💡 <b>Sharp insight:</b> {_esc(_clip(iv.get('insight'), 260))}")
+        for q in (iv.get("followups") or [])[:3]:
+            lines.append(f"  • {_esc(_clip(q, 160))}")
+        if iv.get("model_answer"):
+            lines.append(f"🗣 <b>30s Model Answer:</b> {_esc(_clip(iv.get('model_answer'), 450))}")
+    if data.get("think_deeper"):
+        lines.extend(["", f"🧠 <b>Think Deeper:</b> {_esc(_clip(data.get('think_deeper'), 260))}"])
+    refs = [x for x in (lm.get("act"), lm.get("case")) if x]
+    if refs:
+        lines.append(f"📚 <b>Read next:</b> {_esc(_clip(' · '.join(str(x) for x in refs), 260))}")
+    if r:
+        lines.append(
+            f"⭐ Legal {_stars(r.get('legal_impact'))} · "
+            f"Interview {_stars(r.get('interview_value'))} · "
+            f"Exam {_stars(r.get('exam_relevance'))}"
+        )
+    return "\n".join(lines)
+
+
+def run_prep(chat_id, topic, thread=None, mid=None):
+    """Generate and deliver an on-demand law-student & interview prep brief."""
+    data = ai_law_prep(topic)
+    if not data:
+        msg = f"⚠️ Couldn't build a law prep brief for “{_esc(_clip(topic, 100))}” just now. Please try again."
+        if mid:
+            _edit(chat_id, mid, msg)
+        else:
+            _send(chat_id, msg, thread=thread)
+        return False
+    text = format_prep_message(topic, data)
+    if mid:
+        _edit(chat_id, mid, text)
+    else:
+        _send(chat_id, text, thread=thread)
+    return True
 
 
 def ai_explainer(topic):
@@ -887,39 +1033,39 @@ def send_news_message(title_en, title_bm, published_str, importance_stars, notio
         lines.append(f"🇲🇾 <b>{_esc(_clip(title_bm, 400))}</b>")
     else:
         lines.append(f"📰 <b>{_esc(_clip(source_title, 400))}</b>")
-    if lens.get("label"):
-        lines.append(f"{lens_emoji} <b>Legal Lens:</b> {_esc(_clip(lens_label, 60))}")
-    lines.append(f"📅 {_esc(published_str)}")
-
-    if brief.get("facts") or brief.get("statute") or brief.get("importance"):
-        lines.append("")
-        lines.append("⚡ <b>60-Second Read</b>")
-        if brief.get("facts"):
-            lines.append(f"📋 <b>Facts:</b> {_esc(_clip(brief.get('facts'), 900))}")
-        if brief.get("statute"):
-            lines.append(f"📜 <b>Statute:</b> {_esc(_clip(brief.get('statute'), 500))}")
-        if brief.get("importance"):
-            lines.append(f"⭐ <b>Importance:</b> {_esc(_clip(brief.get('importance'), 900))}")
-
-    if r:
-        lines.append("")
-        lines.append(
-            "⭐ <b>Ratings</b> — "
-            f"Legal {_stars(r.get('legal_impact'))} · "
-            f"Interview {_stars(r.get('interview_value'))} · "
-            f"Exam {_stars(r.get('exam_relevance'))}"
-        )
+    category = a.get("category") or ""
+    if category:
+        lines.append(f"{_esc(_clip(category, 60))} · 📅 {_esc(published_str)}")
     else:
-        lines.append(f"⭐ <b>Importance:</b> {_esc(importance_stars)}")
+        if lens.get("label"):
+            lines.append(f"{lens_emoji} <b>{_esc(_clip(lens_label, 60))}</b>")
+        lines.append(f"📅 {_esc(published_str)}")
+
+    facts = brief.get("facts")
+    affects_you = brief.get("affects_you") or brief.get("importance")
+    real_angle = brief.get("real_angle")
+    statute = str(brief.get("statute") or "").strip()
+    if statute.lower() in ("not identified in the supplied source", "none", "n/a", "-"):
+        statute = ""
+
+    if facts or affects_you or real_angle or statute:
+        lines.append("")
+        if facts:
+            lines.append(f"📌 <b>What happened:</b> {_esc(_clip(facts, 800))}")
+        if affects_you:
+            lines.append(f"💡 <b>Why it affects you:</b> {_esc(_clip(affects_you, 800))}")
+        if real_angle:
+            lines.append(f"🔍 <b>The real angle:</b> {_esc(_clip(real_angle, 800))}")
+        if statute:
+            lines.append(f"📜 <b>Law / Statute:</b> {_esc(_clip(statute, 400))}")
 
     message = "\n".join(lines)
-    # Without an AI analysis there is no brief or video script to link to.
-    kb = [[{"text": "🎓 Interview & Deep Analysis" if analysis else "🗂 Saved in Notion", "url": notion_url}]]
+    # Clean buttons; reply /prep on any post for on-demand law-student & interview prep.
+    kb = [[{"text": "🗂 Saved in Notion", "url": notion_url}]]
     if video_url:
         kb[0].append({"text": "🎬 Video Script", "url": video_url})
     vid_id = _page_id(video_url)
     if vid_id and (a.get("video") or {}).get("script"):
-        # Tap → the bot renders the AI video and sends it back here (takes a few min).
         kb.append([{"text": "🎥 Make AI Video (tap & wait)", "callback_data": f"v:{vid_id}"}])
     kb.append([{"text": "🔗 Baca Artikel / Read Article", "url": link}])
     reply_markup = {"inline_keyboard": kb}
@@ -960,7 +1106,8 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
     # missing setup must never dump the new feeds into General.
     sources = parliament_sources()
     feed_specs = [("local", url, False) for url in LOCAL_FEED_URLS]
-    feed_specs.append(("international", INTERNATIONAL_FEED_URL, False))
+    for url in INTERNATIONAL_FEED_URLS:
+        feed_specs.append(("international", url, False))
     for section in PARLIAMENT_SECTIONS:
         if section in configured_sections:
             url = sources[section]["feed_url"]
@@ -1099,6 +1246,11 @@ def fetch_and_post_news(minutes_window=1440, max_posts=20, local_max_posts=8,
                     seen_links.add(canonical_url(link))
                     continue
                 analysis = ai_lens(saved_title, summary, section=section)
+                if analysis and analysis.get("worth_posting") is False:
+                    print(f"Skipped low-impact story ({analysis.get('skip_reason') or 'not relevant'}): {source_title}")
+                    seen_this_run.add(key)
+                    seen_links.add(canonical_url(link))
+                    continue
                 notion_url = push_to_notion(saved_title, title_bm or "Terjemahan tidak tersedia.", link,
                                             published_str, date_iso, importance_stars, analysis)
             if not notion_url:
@@ -1573,6 +1725,93 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
 
 
 # ---- webhook job queue: the Vercel webhook writes jobs/*.json + triggers a run ----
+def _put_repo_json(path, obj, message):
+    """Write a JSON config file to main via the GitHub Contents API."""
+    import base64
+    url = f"https://api.github.com/repos/{BOT_REPO}/contents/{path}"
+    content = base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
+    for attempt in range(4):
+        try:
+            got = requests.get(url + "?ref=main", headers=_gh_headers(), timeout=15)
+            body = {"message": message, "content": content, "branch": "main"}
+            if got.status_code == 200:
+                body["sha"] = got.json().get("sha")
+            res = requests.put(url, headers=_gh_headers(), timeout=15, json=body)
+            if res.status_code in (200, 201):
+                return True
+        except Exception as e:
+            print("put repo file error:", path, e)
+        time.sleep(1 + attempt)
+    return False
+
+
+def _archive_all_notion_pages():
+    """Archive all active pages in the Notion news database so the feed starts fresh."""
+    if not NOTION_TOKEN:
+        return 0
+    url = f"https://api.notion.com/v1/databases/{NOTION_DATABASE_ID}/query"
+    archived = 0
+    for _ in range(30):
+        res = requests.post(url, json={"page_size": 100}, headers=NOTION_HEADERS, timeout=30)
+        if res.status_code != 200:
+            print("Reset Notion query error:", res.status_code, res.text[:200])
+            break
+        results = res.json().get("results") or []
+        if not results:
+            break
+        for pg in results:
+            pid = pg.get("id")
+            if not pid:
+                continue
+            r = requests.patch(f"https://api.notion.com/v1/pages/{pid}", json={"archived": True},
+                               headers=NOTION_HEADERS, timeout=30)
+            if r.status_code == 200:
+                archived += 1
+        if len(results) < 100:
+            break
+    return archived
+
+
+def run_reset_news(chat_id, thread=None):
+    """Wipe old Local & International topics (delete + recreate) and archive old Notion news."""
+    cfg = load_news_topics()
+    target_chat = cfg.get("chat_id") or chat_id or TELEGRAM_CHAT_ID
+    recreated = []
+    for key, label in (("local_thread_id", "🇲🇾 Local News"),
+                       ("international_thread_id", "🌍 International News")):
+        old_id = cfg.get(key)
+        if old_id and int(old_id) != 1:
+            tg("deleteForumTopic", {"chat_id": target_chat, "message_thread_id": int(old_id)})
+        created = tg("createForumTopic", {"chat_id": target_chat, "name": label})
+        new_id = None
+        try:
+            new_id = created.json().get("result", {}).get("message_thread_id") if created else None
+        except Exception:
+            new_id = None
+        if new_id:
+            cfg["chat_id"] = target_chat
+            cfg[key] = new_id
+            recreated.append((label, new_id))
+    if recreated:
+        try:
+            with open(NEWS_CONFIG_FILE, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+        except OSError:
+            pass
+        _put_repo_json("newscfg.json", cfg, "news-bot: recreate clean news topics")
+        for label, new_id in recreated:
+            _send(target_chat, f"✅ Fresh {label} topic ready! Only high-impact, relatable news will be posted here.",
+                  thread=new_id)
+    archived = _archive_all_notion_pages()
+    summary_thread = cfg.get("local_thread_id") or thread
+    _send(target_chat,
+          f"🧹 <b>Reset complete!</b>\n• Recreated {len(recreated)} clean news topic(s)\n"
+          f"• Archived {archived} old Notion page(s)\n\n"
+          "Send <code>/news</code> when you want the first fresh batch, or wait for the next scheduled run.",
+          thread=summary_thread)
+    return {"recreated": len(recreated), "archived": archived}
+
+
 def _delete_repo_file(path):
     """Delete a job or flag file on main through the GitHub API. Unlike `git push`,
     this cannot silently fail because the webhook committed something meanwhile."""
@@ -1665,6 +1904,10 @@ def run_job(path):
                             video_sequence=video_sequence, avoid_backgrounds=avoid_backgrounds)
         elif t == "search":
             run_search(chat, job.get("query"), thread=thread)
+        elif t == "prep":
+            run_prep(chat, job.get("topic") or "Malaysian law", thread=thread, mid=pmid)
+        elif t == "resetnews":
+            run_reset_news(chat, thread=thread)
         elif t == "news":
             posted = fetch_and_post_news(minutes_window=1440)
             if chat and not posted:
@@ -1778,10 +2021,12 @@ def handle_commands():
 
 def set_commands():
     tg("setMyCommands", {"commands": [
-        {"command": "news", "description": "Check for the latest legal news now"},
+        {"command": "news", "description": "Check for the latest high-impact news now"},
+        {"command": "prep", "description": "On-demand law & interview prep brief (/prep <topic>)"},
+        {"command": "setupprep", "description": "Create the Law & Interview Prep topic"},
         {"command": "setupnews", "description": "Split local and international news into topics"},
         {"command": "setupparliament", "description": "Create Dewan Negara and Dewan Rakyat topics"},
-        {"command": "search", "description": "Search past legal news by date (e.g. /search 2026-07-15)"},
+        {"command": "search", "description": "Search past news by date (e.g. /search 2026-07-15)"},
         {"command": "help", "description": "How to use this bot"},
     ]})
 
