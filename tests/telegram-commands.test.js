@@ -145,3 +145,50 @@ test('/hidegeneral refuses to hide the Dewan Rakyat topic', async () => {
   await send(message('/hidegeneral', { from: 1 }));
   assert.ok(!calls.telegram.some((c) => c.method === 'hideGeneralForumTopic'));
 });
+
+test('/setupprep is admin-only and saves prepcfg.json', async () => {
+  let calls = fakeServices({ admins: [1] });
+  await send(message('/setupprep', { from: 7 }));
+  assert.ok(!calls.puts.some((p) => p.path === 'prepcfg.json'));
+  calls = fakeServices({ admins: [1] });
+  const origFetch = global.fetch;
+  global.fetch = async (url, options = {}) => {
+    if (url.includes('createForumTopic')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_thread_id: 777 } }) };
+    }
+    return origFetch(url, options);
+  };
+  await send(message('/setupprep', { from: 1 }));
+  assert.deepEqual(calls.puts.find((p) => p.path === 'prepcfg.json').value, { chat_id: GROUP, thread_id: 777 });
+});
+
+test('/prep queues a job in the prep topic and supports replying to a news post', async () => {
+  const calls = fakeServices({ files: { 'prepcfg.json': { chat_id: GROUP, thread_id: 777 } } });
+  await send(message('/prep RON95 subsidy legal basis', { thread: 2027 }));
+  await send({
+    message: {
+      message_id: 11, text: '/prep', chat: { id: GROUP, type: 'supergroup' },
+      from: { id: 7 }, message_thread_id: 2027,
+      reply_to_message: { text: 'Parliament passes new digital law\nMore details...' },
+    },
+  });
+  const queued = jobs(calls);
+  assert.equal(queued.length, 2);
+  assert.equal(queued[0].value.type, 'prep');
+  assert.equal(queued[0].value.message_thread_id, 777);
+  assert.equal(queued[1].value.topic, 'Parliament passes new digital law');
+});
+
+test('/resetnews requires admin and confirm before queueing', async () => {
+  let calls = fakeServices({ admins: [1] });
+  await send(message('/resetnews confirm', { from: 7 }));
+  assert.equal(jobs(calls).length, 0);
+  calls = fakeServices({ admins: [1] });
+  await send(message('/resetnews', { from: 1 }));
+  assert.equal(jobs(calls).length, 0);
+  assert.match(replies(calls)[0], /\/resetnews confirm/);
+  calls = fakeServices({ admins: [1] });
+  await send(message('/resetnews confirm', { from: 1 }));
+  assert.equal(jobs(calls).length, 1);
+  assert.equal(jobs(calls)[0].value.type, 'resetnews');
+});
