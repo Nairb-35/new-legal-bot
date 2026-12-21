@@ -119,16 +119,16 @@ async function isGroupAdmin(home, source) {
 async function mayUse(chat, source) {
   const home = await newsChatId();
   if (String(chat) === home) return true;
-  for (const file of ['videocfg.json', 'explaincfg.json']) {
+  for (const file of ['videocfg.json', 'explaincfg.json', 'prepcfg.json']) {
     const cfg = await ghGetJson(file);
     if (cfg && String(cfg.chat_id) === String(chat)) return true;
   }
   return isGroupAdmin(home, source);
 }
 
-const ADMIN_COMMANDS = ['/setupvideos', '/setvideos', '/setupexplainers', '/setupnews', '/setupparliament',
-  '/setparliament', '/hidegeneral', '/toon'];
-const MEMBER_COMMANDS = ['/vtest', '/explain', '/news', '/search'];
+const ADMIN_COMMANDS = ['/setupvideos', '/setvideos', '/setupexplainers', '/setupprep', '/setprep',
+  '/setupnews', '/setupparliament', '/setparliament', '/hidegeneral', '/toon', '/resetnews'];
+const MEMBER_COMMANDS = ['/vtest', '/explain', '/prep', '/news', '/search'];
 
 async function ghPatchNewsConfig(chat, patch, expected = {}) {
   const url = `https://api.github.com/repos/${REPO}/contents/newscfg.json`;
@@ -274,6 +274,35 @@ async function startExplain(chat, replyTo, topic) {
   await startRender(target, thread, reply, text, { type: 'explain', topic });
 }
 
+async function startPrep(chat, replyTo, topic, fallbackThread) {
+  const cfg = await ghGetJson('prepcfg.json');        // set by /setupprep or /setprep
+  const target = (cfg && cfg.chat_id) || chat;
+  const thread = (cfg && cfg.thread_id) || (String(target) === String(chat) ? fallbackThread : undefined);
+  const sameChat = String(target) === String(chat);
+  const reply = (thread || !sameChat) ? undefined : replyTo;
+  const msg = {
+    chat_id: target,
+    text: '🎓 <b>Building law & interview prep:</b> ' + escapeHtml(topic.slice(0, 120)) + '\n<i>Working on it…</i>',
+    parse_mode: 'HTML',
+    ...inTopic(thread),
+  };
+  if (reply) msg.reply_to_message_id = reply;
+  const sent = await tg('sendMessage', msg);
+  const pmid = sent.result && sent.result.message_id;
+  const queued = await queueJob({
+    type: 'prep',
+    topic,
+    chat_id: target,
+    message_thread_id: inTopic(thread).message_thread_id || null,
+    progress_msg_id: pmid || null,
+    reply_to: reply || null,
+    ts: Math.floor(Date.now() / 1000),
+  }, 'prep job');
+  if (queued) return;
+  if (pmid) await tg('editMessageText', { chat_id: target, message_id: pmid, text: QUEUE_FAILED });
+  else await say(target, thread, QUEUE_FAILED);
+}
+
 async function handleButton(cq) {
   const data = cq.data || '';
   const chat = cq.message && cq.message.chat && cq.message.chat.id;
@@ -359,6 +388,25 @@ async function handleCommand(msg) {
       const desc = (r && r.description) || 'unknown error';
       await say(chat, tid, '⚠️ Couldn\'t create the topic: ' + desc + '\nMake sure Topics is ON and I am an admin with Manage Topics, then retry /setupexplainers.');
     }
+  } else if (command === '/setupprep') {
+    const r = await tg('createForumTopic', { chat_id: chat, name: '🎓 Law & Interview Prep' });
+    if (r && r.ok && r.result && r.result.message_thread_id) {
+      const topic = r.result.message_thread_id;
+      if (await saveSetting(chat, tid, 'prepcfg.json', { chat_id: chat, thread_id: topic }, 'set law prep destination')) {
+        await tg('sendMessage', { chat_id: chat, message_thread_id: topic, text: '✅ Created this "🎓 Law & Interview Prep" topic.\nSend  /prep <topic or headline>  here (or reply /prep to any news post) for an on-demand law-student & interview brief.' });
+      }
+    } else {
+      const desc = (r && r.description) || 'unknown error';
+      await say(chat, tid, '⚠️ Couldn\'t create the topic: ' + desc + '\nMake sure Topics is ON and I am an admin with Manage Topics, then retry /setupprep.');
+    }
+  } else if (command === '/setprep') {
+    if (arg === 'off' || arg === 'reset') {
+      if (await saveSetting(chat, tid, 'prepcfg.json', {}, 'clear law prep destination')) {
+        await say(chat, tid, '↩️ /prep will now reply wherever you run it.');
+      }
+    } else if (await saveSetting(chat, tid, 'prepcfg.json', { chat_id: chat, thread_id: tid || null }, 'set law prep destination')) {
+      await say(chat, tid, '✅ Done — /prep briefs will now be posted ' + (tid ? 'in THIS topic' : 'in THIS chat') + '.');
+    }
   } else if (command === '/setupparliament' || command === '/setparliament') {
     const adoptSection = command === '/setparliament'
       ? ({ negara: 'dewan_negara', rakyat: 'dewan_rakyat' }[arg] || 'invalid') : undefined;
@@ -413,6 +461,27 @@ async function handleCommand(msg) {
   } else if (command === '/explain') {
     if (!rest) await say(chat, tid, 'Add a topic, e.g.  /explain thin skull rule');
     else await startExplain(chat, msg.message_id, rest.slice(0, 300));
+  } else if (command === '/prep') {
+    const replied = msg.reply_to_message && (msg.reply_to_message.text || msg.reply_to_message.caption || '');
+    const topic = rest || String(replied).trim().split('\n')[0].trim();
+    if (!topic) {
+      await say(chat, tid, 'Add a topic or reply to a news post with /prep, e.g.  /prep RON95 subsidy legal basis');
+    } else {
+      await startPrep(chat, msg.message_id, topic.slice(0, 500), tid);
+    }
+  } else if (command === '/resetnews') {
+    if (arg !== 'confirm') {
+      await say(chat, tid, '⚠️ This will delete & recreate Local News and International News topics (clearing old messages) and archive all old Notion news pages.\n\nSend  /resetnews confirm  to proceed.');
+    } else {
+      await say(chat, tid, '🧹 Resetting Local & International news topics and archiving old Notion data… This takes about a minute.');
+      const queued = await queueJob({
+        type: 'resetnews',
+        chat_id: chat,
+        message_thread_id: tid || null,
+        ts: Math.floor(Date.now() / 1000),
+      }, 'resetnews job');
+      if (!queued) await say(chat, tid, QUEUE_FAILED);
+    }
   } else if (command === '/toon') {
     if (arg === 'on') {
       if (await saveSetting(chat, tid, 'toon.json', { on: true }, 'toon on')) {
@@ -443,7 +512,7 @@ async function handleCommand(msg) {
       message_thread_id: tid || null, ts: Math.floor(Date.now() / 1000) }, 'search job');
     if (!queued) await say(chat, tid, QUEUE_FAILED);
   } else if (command === '/help' || command === '/start') {
-    await say(chat, tid, '⚖️ Legal News Bot\n/news — latest news now\n/search 2026-07-15 — news saved on a date\n/explain <topic> — explainer video\n/vtest — test the AI video maker\n\nAdmins only:\n/setupnews — split local and international news into topics\n/setupparliament — separate Dewan Negara and Dewan Rakyat, with RTM links\n/setupvideos, /setupexplainers — topics for the videos\n/setvideos — post videos in this chat or topic\n/toon on|off — cartoon vs real-footage style\n/hidegeneral — hide the built-in General topic');
+    await say(chat, tid, '⚖️ Legal & Politics News Bot\n/news — latest high-impact news now\n/prep <topic> — on-demand law & interview prep brief (or reply /prep to any news post)\n/search 2026-07-15 — news saved on a date\n/explain <topic> — explainer video\n/vtest — test the AI video maker\n\nAdmins only:\n/setupnews — split local and international news into topics\n/setupprep, /setprep — dedicated topic for on-demand law & interview prep\n/setupparliament — separate Dewan Negara and Dewan Rakyat, with RTM links\n/setupvideos, /setupexplainers — topics for the videos\n/setvideos — post videos in this chat or topic\n/resetnews confirm — wipe old Local/International news & archive old Notion pages\n/toon on|off — cartoon vs real-footage style\n/hidegeneral — hide the built-in General topic');
   } else if (command === '/id') {
     await say(chat, tid, '🆔 chat: ' + chat + (tid ? '\n📌 topic: ' + tid : '\n(no topic — send /id inside the Videos topic)'));
   }
