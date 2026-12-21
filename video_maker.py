@@ -14,9 +14,22 @@ LIB = os.path.join(HERE, "lib")
 WORK = os.path.join(HERE, "_vwork")
 os.makedirs(WORK, exist_ok=True)
 FF = imageio_ffmpeg.get_ffmpeg_exe()
-VOICE, RATE = "en-US-AndrewNeural", "+15%"
+VOICES = {
+    "sg": ("en-SG-WayneNeural", "+14%"),
+    "sg_f": ("en-SG-LunaNeural", "+14%"),
+    "bm": ("ms-MY-OsmanNeural", "+12%"),
+    "bm_f": ("ms-MY-YasminNeural", "+12%"),
+    "us": ("en-US-AndrewNeural", "+15%"),
+}
+DEFAULT_VOICE_KEY = "sg"
+VOICE, RATE = VOICES[DEFAULT_VOICE_KEY]
 HFPS = 15
 PEXELS_PROXY = "https://new-legal-bot.vercel.app/api/pexels"   # returns a fresh Pexels clip URL if a key is set
+
+
+def _resolve_voice(voice_key=None):
+    key = str(voice_key or DEFAULT_VOICE_KEY).strip().lower()
+    return VOICES.get(key, VOICES[DEFAULT_VOICE_KEY])
 
 def _pexels_fetch(term, idx):
     """Ask the Vercel proxy for a fresh Pexels clip for this term and download it
@@ -304,9 +317,9 @@ def resolve(term, i, seed=0, avoid=None, toon=False):
     return vs[idx]
 
 # ---- voice + timing ----
-def _synth(script, audio):
+def _synth(script, audio, voice=VOICE, rate=RATE):
     async def go():
-        c = edge_tts.Communicate(script, VOICE, rate=RATE); sb = []
+        c = edge_tts.Communicate(script, voice, rate=rate); sb = []
         with open(audio, "wb") as f:
             async for ch in c.stream():
                 if ch["type"] == "audio": f.write(ch["data"])
@@ -324,11 +337,11 @@ def _chunks(text):
             g.append(" ".join(cur)); cur = []
     if cur: g.append(" ".join(cur))
     return g
-def _caps(sentz):
+def _caps(sentz, voice=VOICE, rate=RATE):
     sem = asyncio.Semaphore(6)
     async def measure(txt):
         async with sem:
-            c = edge_tts.Communicate(txt, VOICE, rate=RATE); d = None
+            c = edge_tts.Communicate(txt, voice, rate=rate); d = None
             async for ch in c.stream():
                 if ch["type"] == "SentenceBoundary": d = ch["duration"]/1e7
             return d if d else max(0.35, 0.045*len(txt))
@@ -360,20 +373,62 @@ def _wrap_caption(text, width=18):
         lines[-2:] = [" ".join(lines[-2:])]
     return r"\N".join(lines)
 
-def _caption_markup(text):
-    """Give every caption a small kinetic colour accent without changing the art."""
-    # Keep the script's punctuation: it carries meaning and makes short caption
-    # chunks read naturally instead of looking like disconnected word cards.
+def _caption_markup(text, active_idx=None):
+    """CapCut/Hormozi-style kinetic caption: highlights the currently spoken word in gold."""
     clean = re.sub(r"[{}]", "", (text or "")).strip().upper()
     wrapped = _wrap_caption(clean)
-    words = wrapped.split()
-    if len(words) < 2:
-        return wrapped
-    # Highlight the final semantic beat in kampung-gold; reset is explicit so
-    # punctuation and following ASS events cannot inherit the colour.
-    last = words[-1]
-    prefix = " ".join(words[:-1])
-    return prefix + r" {\c&H0015CCFA&}" + last + r"{\c&H00FFFFFF&}"
+    lines = wrapped.split(r"\N")
+    tokens = [ln.split() for ln in lines]
+    total = sum(len(t) for t in tokens)
+    if total == 0:
+        return ""
+    if active_idx is None:
+        active_idx = total - 1
+    out_lines, pos = [], 0
+    for line_words in tokens:
+        rendered = []
+        for w in line_words:
+            if pos == active_idx:
+                rendered.append(r"{\c&H0015CCFA&\fscx108\fscy108}" + w + r"{\c&H00FFFFFF&\fscx100\fscy100}")
+            else:
+                rendered.append(w)
+            pos += 1
+        out_lines.append(" ".join(rendered))
+    return r"\N".join(out_lines)
+
+
+def _word_caption_events(caps, tt):
+    """Emit word-by-word active-highlight ASS events across each timed chunk."""
+    events = []
+    for chunk, a, b in caps:
+        words = re.sub(r"[{}]", "", (chunk or "")).strip().split()
+        if not words or b <= a:
+            continue
+        weights = [max(2, len(re.sub(r"[^\w]", "", w))) for w in words]
+        wsum = float(sum(weights))
+        t = a
+        for idx, wt in enumerate(weights):
+            nxt = b if idx == len(weights) - 1 else t + (b - a) * (wt / wsum)
+            if nxt - t >= 0.04:
+                events.append(f"Dialogue: 2,{tt(t)},{tt(nxt)},Main,,0,0,0,,{_caption_markup(chunk, idx)}")
+            t = nxt
+    return events
+
+
+def _build_hud_overlay(path, bar_path):
+    """Render a subtle top/bottom readability vignette PNG and a gold progress bar PNG."""
+    w, h = 1080, 1920
+    arr = np.zeros((h, w, 4), dtype=np.uint8)
+    # Soft dark gradient at top (hook readability) and lower-middle/bottom (caption + mascot contrast).
+    top_h = 340
+    top_alpha = np.linspace(155, 0, top_h, dtype=np.uint8)[:, None]
+    arr[:top_h, :, 3] = top_alpha
+    bot_h = 560
+    bot_alpha = np.linspace(0, 175, bot_h, dtype=np.uint8)[:, None]
+    arr[h - bot_h:, :, 3] = bot_alpha
+    Image.fromarray(arr, "RGBA").save(path)
+    Image.new("RGBA", (w, 10), (250, 204, 21, 245)).save(bar_path)
+    return path, bar_path
 
 # ---- cartoon host ----
 def _remove_bg(path):
@@ -463,20 +518,21 @@ def _toon_variant_filter(video_sequence, beat_index, segment_index=0):
             "setsar=1,fps=30")
 
 def render(title, script, broll_terms, out_path, progress=None, toon=None,
-           video_sequence=None, avoid_backgrounds=None, scene_usage=None):
+           video_sequence=None, avoid_backgrounds=None, scene_usage=None, voice=None):
     def rep(p, label=""):
         if progress:
             try: progress(int(p), label)
             except Exception: pass
     script = (script or "").strip()
     if not script: raise ValueError("empty script")
+    voice_name, voice_rate = _resolve_voice(voice)
     # toon=None → auto (cartoon if a lib/toon/ set exists); toon=True/False forces it.
     if toon is None:
         toon = toon_available()
     toon = bool(toon) and toon_available()
     rep(4, "Preparing")
     audio = os.path.join(WORK, "voice.mp3")
-    sentz = _synth(script, audio)
+    sentz = _synth(script, audio, voice=voice_name, rate=voice_rate)
     rep(12, "Voiceover ready")
 
     sd = subprocess.run([FF, "-i", audio, "-af", "silencedetect=noise=-32dB:d=0.12", "-f", "null", "-"],
@@ -495,20 +551,23 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
             sentz.append((part, t, length)); t += length
 
     rep(16, "Timing captions")
-    caps = _caps(sentz)
+    caps = _caps(sentz, voice=voice_name, rate=voice_rate)
     for i in range(len(caps)-1): caps[i][2] = caps[i+1][1]
     caps[-1][2] = AUD
     rep(30, "Captions ready")
     def tt(x):
         h=int(x//3600); mn=int(x%3600//60); s=x%60; return f"{h:d}:{mn:02d}:{s:05.2f}"
-    ev = [f"Dialogue: 2,{tt(a)},{tt(b)},Main,,0,0,0,,{{\\fad(90,80)}}{_caption_markup(c)}"
-          for c, a, b in caps]
+    ev = _word_caption_events(caps, tt)
+    hook_title = re.sub(r"[{}]", "", (title or "").strip()).upper()[:64]
+    if hook_title and AUD > 1.0:
+        ev.append(f"Dialogue: 3,{tt(0.0)},{tt(min(2.6, AUD))},Hook,,0,0,0,,{{\\fad(120,260)}}{_wrap_caption(hook_title, 22)}")
     if AUD > 3:
-        ev.append(f"Dialogue: 3,{tt(max(0, AUD-2.2))},{tt(AUD)},End,,0,0,0,,{{\\fad(180,220)}}SAVE  ·  SHARE  ·  FOLLOW")
+        ev.append(f"Dialogue: 3,{tt(max(0, AUD-2.6))},{tt(AUD)},End,,0,0,0,,{{\\fad(180,220)}}WHAT DO YOU THINK?  ·  COMMENT BELOW")
     header = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\n"
     "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-    "Style: Main,Arial,82,&H00FFFFFF,&H000000FF,&H00181B24,&H70000000,-1,0,0,0,100,100,0,0,1,7,2,8,82,82,305,1\n"
-    "Style: End,Arial,46,&H0015CCFA,&H000000FF,&H00181B24,&H90000000,-1,0,0,0,100,100,3,0,3,2,0,2,70,70,74,1\n\n"
+    "Style: Main,Arial,86,&H00FFFFFF,&H000000FF,&H0012141C,&H80000000,-1,0,0,0,100,100,0,0,1,8,3,8,72,72,340,1\n"
+    "Style: Hook,Arial,62,&H0015CCFA,&H000000FF,&H0012141C,&HC012141C,-1,0,0,0,100,100,1,0,3,18,0,8,64,64,95,1\n"
+    "Style: End,Arial,44,&H0015CCFA,&H000000FF,&H00181B24,&HB0000000,-1,0,0,0,100,100,2,0,3,12,0,2,60,60,72,1\n\n"
     "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
     open(os.path.join(WORK, "subs.ass"), "w", encoding="utf-8").write(header + "\n".join(ev) + "\n")
 
@@ -627,13 +686,31 @@ def render(title, script, broll_terms, out_path, progress=None, toon=None,
     rep(94, "Stitching")
 
     oy = 1920 - HEAD_H - 30
+    hud, bar_img = _build_hud_overlay(os.path.join(WORK, "hud.png"), os.path.join(WORK, "bar.png"))
     rep(96, "Adding captions & audio")
     # Telegram rejects bot uploads over 50 MB: cap the bitrate so any length fits in ~45 MB.
     video_kbps = int(min(6000, 45 * 8000 / max(AUD, 1) - 192))
+    bgm_path = os.path.join(LIB, "bgm.mp3")
+    if os.path.exists(bgm_path):
+        bgm_in = ["-stream_loop", "-1", "-i", bgm_path]
+        bgm_filter = f"[5:a]volume=0.09,afade=t=in:st=0:d=0.6,afade=t=out:st={max(0, AUD-1.5):.2f}:d=1.5[bgm];"
+    else:
+        # $0 zero-copyright warm ambient news bed synthesized natively by FFmpeg.
+        bgm_in = ["-f", "lavfi", "-i",
+                  f"aevalsrc=0.025*(sin(2*PI*110*t)+0.6*sin(2*PI*164.8*t)+0.4*sin(2*PI*220*t))*(0.7+0.3*sin(2*PI*1.6*t)):s=48000:d={AUD + 1:.2f}"]
+        bgm_filter = f"[5:a]lowpass=f=360,afade=t=in:st=0:d=0.6,afade=t=out:st={max(0, AUD-1.5):.2f}:d=1.5[bgm];"
+    prog_dur = max(0.5, float(AUD))
     subprocess.run([FF, "-y", "-i", "bg.mp4", "-i", os.path.join(WORK, "head.mov"), "-i", audio,
-        "-filter_complex", (f"[0:v][1:v]overlay=x='8+4*sin(t*2.2)':y='{oy}+5*sin(t*2.8)':shortest=1,ass=subs.ass[v];"
-                            "[2:a]highpass=f=75,acompressor=threshold=-18dB:ratio=3:attack=18:release=220,"
-                            "loudnorm=I=-16:TP=-1.5:LRA=7[a]"),
+        "-i", hud, "-i", bar_img, *bgm_in,
+        "-filter_complex", (
+            f"[0:v][3:v]overlay=0:0[bg_hud];"
+            f"[bg_hud][1:v]overlay=x='8+4*sin(t*2.2)':y='{oy}+5*sin(t*2.8)':shortest=1[bg_host];"
+            f"[bg_host][4:v]overlay=x='-w+w*min(1,t/{prog_dur:.3f})':y=0,ass=subs.ass[v];"
+            "[2:a]highpass=f=75,acompressor=threshold=-18dB:ratio=3:attack=18:release=220,"
+            "loudnorm=I=-16:TP=-1.5:LRA=7[vo];"
+            + bgm_filter +
+            "[vo][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]"
+        ),
         "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
         "-preset", "slow", "-tune", "animation", "-crf", "18",
         "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps * 2}k",

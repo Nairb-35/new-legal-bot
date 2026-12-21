@@ -436,8 +436,9 @@ def ai_lens(title, summary, section="local"):
                 "'issue' (one related issue to watch)), "
                 "video (object for a 55–60s vertical short — keys: "
                 "hooks (array of 2 scroll-stopping BBK-style opening lines, each <= 10 words, one bold/provocative and one curiosity-gap), "
-                "script (string, WORD-FOR-WORD spoken narration of ~130–150 words in a punchy, relatable Malaysian creator voice that hooks fast, "
-                "explains what happened, why it affects your life, and the real political/legal catch — no stage directions inside it), "
+                "script (string, WORD-FOR-WORD spoken narration of ~130–150 words in a punchy, relatable Malaysian creator voice: "
+                "open with a scroll-stopping hook in <=10 words, explain what happened in plain speech, explain how it hits an ordinary Malaysian's wallet/life, "
+                "reveal the real political/legal catch nobody mentions, and end with ONE sharp debate question that makes viewers comment — no stage directions inside it), "
                 "beats (array of 4–5 objects each with 'say', 'caption' (<= 6 words) and 'visual'), "
                 "broll (array of 10–16 SHORT, LITERAL stock-video search phrases, 2–4 plain English words each, universal nouns only), "
                 "takeaway (string, one memorable pinned-comment line), "
@@ -1639,6 +1640,18 @@ def _toon_on():
     return False
 
 
+def _voice_choice():
+    """Video voiceover preset from voicecfg.json (sg, sg_f, bm, bm_f, us). Defaults to sg."""
+    try:
+        if os.path.exists("voicecfg.json"):
+            val = str(json.load(open("voicecfg.json", encoding="utf-8")).get("voice") or "").strip().lower()
+            if val:
+                return val
+    except Exception:
+        pass
+    return "sg"
+
+
 def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
                     cancel_id=None, thread=None, toon=None, video_sequence=None,
                     avoid_backgrounds=None):
@@ -1702,7 +1715,8 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
                            progress=on_progress, toon=use_toon,
                            video_sequence=video_sequence,
                            avoid_backgrounds=avoid_backgrounds,
-                           scene_usage=used_backgrounds)
+                           scene_usage=used_backgrounds,
+                           voice=_voice_choice())
         if use_toon:
             _record_background_usage(video_sequence, used_backgrounds)
         _edit(chat_id, mid, f"✅ <b>Video ready</b> for “{lab}” — uploading… 📤")
