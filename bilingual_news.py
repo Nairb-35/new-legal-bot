@@ -1502,13 +1502,21 @@ def _send_video(chat_id, path, caption="", reply_to=None, message_thread_id=None
         return None
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
     data = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML", "supports_streaming": "true"}
-    if message_thread_id:
-        data["message_thread_id"] = message_thread_id
+    if message_thread_id and int(message_thread_id) != 1:
+        data["message_thread_id"] = int(message_thread_id)
     elif reply_to:
         data["reply_to_message_id"] = reply_to
     try:
         with open(path, "rb") as f:
-            return requests.post(url, data=data, files={"video": f}, timeout=600)
+            res = requests.post(url, data=data, files={"video": f}, timeout=600)
+        if res.status_code == 400 and ("thread not found" in res.text.lower() or "reply" in res.text.lower()):
+            print("sendVideo retrying in main chat after 400:", res.text[:200])
+            fallback = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML", "supports_streaming": "true"}
+            with open(path, "rb") as f:
+                res = requests.post(url, data=fallback, files={"video": f}, timeout=600)
+        if res.status_code != 200:
+            print("sendVideo error:", res.status_code, res.text[:300])
+        return res
     except Exception as e:
         print("sendVideo error:", e)
         return None
@@ -1724,7 +1732,13 @@ def render_and_send(chat_id, title, script, broll, reply_to=None, mid=None,
                           caption=f"🎬 <b>{lab}</b>\nYour AI law short — ready to post! 😄",
                           reply_to=reply_to, message_thread_id=thread)
         if res is None or res.status_code != 200:
-            _edit(chat_id, mid, f"⚠️ Rendered “{lab}” but upload failed (status {getattr(res, 'status_code', '?')}). File may be too large.")
+            detail = ""
+            try:
+                detail = str((res.json() or {}).get("description") or "")[:120] if res is not None else ""
+            except Exception:
+                pass
+            suffix = f" ({detail})" if detail else " File may be too large."
+            _edit(chat_id, mid, f"⚠️ Rendered “{lab}” but upload failed (status {getattr(res, 'status_code', '?')}).{_esc(suffix)}")
     except _Cancelled:
         _edit(chat_id, mid, f"❌ <b>Cancelled.</b> No video made.")
     except Exception as e:
